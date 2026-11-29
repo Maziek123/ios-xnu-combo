@@ -140,6 +140,8 @@ extern int proc_pid(struct proc*);
 
 extern int op2_systrace_match(void);
 extern void op2_systrace_log(const char *kind, int code, long err, uint64_t a0, uint64_t a1);
+extern int op2_sc_match(void);
+extern void op2_sc_count(int mach, int code, int err, uint64_t a0);
 
 void
 mach_syscall(struct arm_saved_state *state)
@@ -201,6 +203,10 @@ mach_syscall(struct arm_saved_state *state)
 	    retval != 0x10004005 /* MACH_RCV_INTERRUPTED */ && retval != 0x10000007 /* MACH_SEND_INTERRUPTED */ &&
 	    op2_systrace_match()) {
 		op2_systrace_log("mach", call_number, retval, args.arg1, args.arg2);
+	}
+
+	if (op2_sc_match()) {   /* syslogd census (bsd/dev/arm/systemcalls.c) */
+		op2_sc_count(1, call_number, (int)retval, args.arg1);
 	}
 
 	DEBUG_KPRINT_SYSCALL_MACH("mach_syscall: retval=0x%x (pid %d, tid %lld)\n", retval,

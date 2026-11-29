@@ -115,6 +115,93 @@ op2_systrace_log(const char *kind, int code, long err, uint64_t a0, uint64_t a1)
 	    (unsigned long long)a0, (unsigned long long)a1);
 }
 
+/*
+ * OP2 (2026-11-29): system-call census of syslogd (at a full core from the UI's start since GPU drawing came back).
+ * Every BSD system call and Mach trap it makes is counted when it returns: calls, failures, the last error and the
+ * last first argument (an fd or a port name). op2_snapshot.c prints the busiest each OP2 TOP interval ("OP2 SC:")
+ * and starts again. A flood of writes points at a sender; one call failing in a tight loop at a dead connection.
+ * Boot-arg op2scount=0: off.
+ */
+#define OP2_SC_MACH 128
+static int op2_sc_on = -1;
+static volatile uint32_t op2_sc_n[SYS_MAXSYSCALL + OP2_SC_MACH], op2_sc_err[SYS_MAXSYSCALL + OP2_SC_MACH];
+static volatile int op2_sc_last[SYS_MAXSYSCALL + OP2_SC_MACH];
+static volatile uint64_t op2_sc_a0[SYS_MAXSYSCALL + OP2_SC_MACH];
+
+int op2_sc_match(void);
+void op2_sc_count(int mach, int code, int err, uint64_t a0);
+void op2_sc_report(void);
+
+int
+op2_sc_match(void)
+{
+	if (op2_sc_on <= 0) {
+		if (op2_sc_on < 0) {
+			int v = 1;
+			PE_parse_boot_argn("op2scount", &v, sizeof(v));
+			op2_sc_on = v ? 1 : 0;
+		}
+		if (op2_sc_on <= 0) {
+			return 0;
+		}
+	}
+	proc_t p = current_proc();
+	return p != NULL && p != kernproc && strncmp(p->p_comm, "syslogd", 8) == 0;
+}
+
+void
+op2_sc_count(int mach, int code, int err, uint64_t a0)
+{
+	if (code < 0) {
+		return;
+	}
+	int i = mach ? SYS_MAXSYSCALL + (code < OP2_SC_MACH ? code : OP2_SC_MACH - 1) :
+	    (code < SYS_MAXSYSCALL ? code : SYS_MAXSYSCALL - 1);
+	OSIncrementAtomic((volatile SInt32 *)&op2_sc_n[i]);
+	if (err != 0) {
+		OSIncrementAtomic((volatile SInt32 *)&op2_sc_err[i]);
+		op2_sc_last[i] = err;
+	}
+	op2_sc_a0[i] = a0;
+}
+
+void
+op2_sc_report(void)
+{
+	if (op2_sc_on <= 0) {
+		return;
+	}
+	uint32_t tot = 0;
+	for (int i = 0; i < SYS_MAXSYSCALL + OP2_SC_MACH; i++) {
+		tot += op2_sc_n[i];
+	}
+	if (tot < 100) {
+		return;   /* syslogd quiet (or not running): no line */
+	}
+	printf("OP2 SC: syslogd %u calls in the interval\n", tot);
+	for (int k = 0; k < 10; k++) {
+		int best = -1;
+		for (int i = 0; i < SYS_MAXSYSCALL + OP2_SC_MACH; i++) {
+			if (op2_sc_n[i] != 0 && (best < 0 || op2_sc_n[i] > op2_sc_n[best])) {
+				best = i;
+			}
+		}
+		if (best < 0 || op2_sc_n[best] * 100u < tot) {
+			break;   /* under 1%: not the loop */
+		}
+		int mach = best >= SYS_MAXSYSCALL;
+		printf("OP2 SC: %2d. %s %d x%u (%u%%) failed %u last err 0x%x a0 0x%llx\n", k + 1, mach ? "mach" : "sys",
+		    mach ? best - SYS_MAXSYSCALL : best, op2_sc_n[best], op2_sc_n[best] * 100u / tot, op2_sc_err[best],
+		    op2_sc_last[best], (unsigned long long)op2_sc_a0[best]);
+		op2_sc_n[best] = 0;
+	}
+	for (int i = 0; i < SYS_MAXSYSCALL + OP2_SC_MACH; i++) {   /* start again (racing counts lost: fine) */
+		op2_sc_n[i] = 0;
+		op2_sc_err[i] = 0;
+		op2_sc_last[i] = 0;
+	}
+}
+
 void
 unix_syscall(
 	     struct arm_saved_state * state,
@@ -217,6 +304,10 @@ unix_syscall(
 		} else {
 			op2_systrace_log("sys", code, error, uthread->uu_arg[0], uthread->uu_arg[1]);
 		}
+	}
+
+	if (op2_sc_match()) {
+		op2_sc_count(0, code, error, (uint64_t)uthread->uu_arg[0]);
 	}
 
 	unix_syscall_kprintf("code %d, error %d, results %x, %x (pid %d - %s, tid %lld)\n", code, error, 

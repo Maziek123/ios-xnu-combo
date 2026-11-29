@@ -252,19 +252,25 @@ extern void op2_fs_sync(void);
 extern uint32_t op2_cpu_mhz_now;
 
 /*
- * Kernel profiler (boot-arg op2prof=0: off). On every timer interrupt: if the interrupted code was the kernel and the
- * current task is backboardd (2026-11-29: 208-232% CPU, almost all kernel time, while drawing at 30 fps), count the
- * unslid PC in a small open-addressing table; samples in user mode and in other tasks only count in the totals. Every
- * OP2 TOP interval the 12 hottest PCs are printed ("OP2 PROF:"), then the table starts again. Symbolize on the build
- * machine: nm -n BUILD/obj/kernel.development.msm8994 (the PCs are unslid, as nm prints them).
+ * Kernel profiler (boot-arg op2prof=0: off). On every timer interrupt, if the current task is one of the targets
+ * (backboardd: 2026-11-29 208-232% CPU while drawing at 30 fps; syslogd: a full core from the UI's start since GPU
+ * drawing came back), count where it was in a small open-addressing table per target: kernel PCs unslid
+ * (0xfffffff0...: nm -n BUILD/obj/kernel.development.msm8994), user PCs as they are (shared cache: subtract the
+ * "OP2 SHARED_REGION: slide=" value; 0x1xxxxxxxx below 0x180000000 = the main binary, slid). Every OP2 TOP interval
+ * the 12 hottest PCs per target are printed ("OP2 PROF:"), then the tables start again; also the syslogd system-call
+ * census (bsd/dev/arm/systemcalls.c, "OP2 SC:").
  */
 #define OP2_PROF_N 1024
-static volatile uint64_t op2_prof_pc[OP2_PROF_N];
-static volatile uint32_t op2_prof_cnt[OP2_PROF_N];
-static volatile uint32_t op2_prof_bb_kernel, op2_prof_bb_user, op2_prof_other, op2_prof_lost;
+#define OP2_PROF_T 2
+static const char *const op2_prof_name[OP2_PROF_T] = { "backboardd", "syslogd" };
+static volatile uint64_t op2_prof_pc[OP2_PROF_T][OP2_PROF_N];
+static volatile uint32_t op2_prof_cnt[OP2_PROF_T][OP2_PROF_N];
+static volatile uint32_t op2_prof_kernel[OP2_PROF_T], op2_prof_user[OP2_PROF_T], op2_prof_lost[OP2_PROF_T];
+static volatile uint32_t op2_prof_other;
 static int op2_prof_on = -1;
 
 void op2_prof_sample(uint64_t pc, int kernel);
+extern void op2_sc_report(void);
 
 void
 op2_prof_sample(uint64_t pc, int kernel)
@@ -285,62 +291,80 @@ op2_prof_sample(uint64_t pc, int kernel)
 	if (t != kernel_task && t != TASK_NULL && t->bsd_info != NULL) {
 		proc_name_kdp(t, name, sizeof(name));
 	}
-	if (strncmp(name, "backboardd", sizeof(name)) != 0) {
+	int w = -1;
+	for (int i = 0; i < OP2_PROF_T; i++) {
+		if (strncmp(name, op2_prof_name[i], sizeof(name)) == 0) {
+			w = i;
+		}
+	}
+	if (w < 0) {
 		OSIncrementAtomic((volatile SInt32 *)&op2_prof_other);
 		return;
 	}
-	if (!kernel) {
-		OSIncrementAtomic((volatile SInt32 *)&op2_prof_bb_user);
-		return;
+	OSIncrementAtomic((volatile SInt32 *)(kernel ? &op2_prof_kernel[w] : &op2_prof_user[w]));
+	if (!kernel && w == 0) {
+		return;   /* backboardd: kernel time only, as before */
 	}
-	OSIncrementAtomic((volatile SInt32 *)&op2_prof_bb_kernel);
-	uint64_t u = VM_KERNEL_UNSLIDE(pc);
+	uint64_t u = kernel ? VM_KERNEL_UNSLIDE(pc) : pc;
+	if (u == 0) {
+		u = 1;   /* 0 marks a free slot */
+	}
+	volatile uint64_t *pcs = op2_prof_pc[w];
+	volatile uint32_t *cnt = op2_prof_cnt[w];
 	uint32_t h = (uint32_t)((u >> 2) * 2654435761u) % OP2_PROF_N;
 	for (int i = 0; i < 8; i++, h = (h + 1) % OP2_PROF_N) {
-		uint64_t cur = op2_prof_pc[h];
+		uint64_t cur = pcs[h];
 		if (cur == u) {
-			OSIncrementAtomic((volatile SInt32 *)&op2_prof_cnt[h]);
+			OSIncrementAtomic((volatile SInt32 *)&cnt[h]);
 			return;
 		}
-		if (cur == 0 && OSCompareAndSwap64(0, u, (volatile UInt64 *)&op2_prof_pc[h])) {
-			OSIncrementAtomic((volatile SInt32 *)&op2_prof_cnt[h]);
+		if (cur == 0 && OSCompareAndSwap64(0, u, (volatile UInt64 *)&pcs[h])) {
+			OSIncrementAtomic((volatile SInt32 *)&cnt[h]);
 			return;
 		}
-		if (op2_prof_pc[h] == u) {
-			OSIncrementAtomic((volatile SInt32 *)&op2_prof_cnt[h]);
+		if (pcs[h] == u) {
+			OSIncrementAtomic((volatile SInt32 *)&cnt[h]);
 			return;
 		}
 	}
-	OSIncrementAtomic((volatile SInt32 *)&op2_prof_lost);
+	OSIncrementAtomic((volatile SInt32 *)&op2_prof_lost[w]);
 }
 
 static void
 op2_prof_report(void)
 {
-	if (op2_prof_on <= 0 || op2_prof_bb_kernel < 50) {
-		return;   /* nothing worth a line: backboardd was not busy in the kernel */
+	if (op2_prof_on <= 0) {
+		return;
 	}
-	printf("OP2 PROF: backboardd samples kernel %u user %u; other %u, lost %u\n", op2_prof_bb_kernel,
-	    op2_prof_bb_user, op2_prof_other, op2_prof_lost);
-	for (int k = 0; k < 12; k++) {
-		int best = -1;
-		for (int i = 0; i < OP2_PROF_N; i++) {
-			if (op2_prof_cnt[i] != 0 && (best < 0 || op2_prof_cnt[i] > op2_prof_cnt[best])) {
-				best = i;
+	for (int w = 0; w < OP2_PROF_T; w++) {
+		uint32_t base = w == 0 ? op2_prof_kernel[w] : op2_prof_kernel[w] + op2_prof_user[w];
+		if (base >= 50) {   /* else nothing worth a line: the target was not busy */
+			printf("OP2 PROF: %s samples kernel %u user %u; other %u, lost %u\n", op2_prof_name[w],
+			    op2_prof_kernel[w], op2_prof_user[w], op2_prof_other, op2_prof_lost[w]);
+			for (int k = 0; k < 12; k++) {
+				int best = -1;
+				for (int i = 0; i < OP2_PROF_N; i++) {
+					if (op2_prof_cnt[w][i] != 0 && (best < 0 || op2_prof_cnt[w][i] > op2_prof_cnt[w][best])) {
+						best = i;
+					}
+				}
+				if (best < 0) {
+					break;
+				}
+				printf("OP2 PROF: %s %2d. 0x%llx %u (%u%%)\n", op2_prof_name[w], k + 1,
+				    (unsigned long long)op2_prof_pc[w][best], op2_prof_cnt[w][best],
+				    op2_prof_cnt[w][best] * 100u / base);
+				op2_prof_cnt[w][best] = 0;
 			}
 		}
-		if (best < 0) {
-			break;
+		for (int i = 0; i < OP2_PROF_N; i++) {   /* start again (a few samples racing this are lost: fine) */
+			op2_prof_cnt[w][i] = 0;
+			op2_prof_pc[w][i] = 0;
 		}
-		printf("OP2 PROF: %2d. 0x%llx %u (%u%%)\n", k + 1, (unsigned long long)op2_prof_pc[best], op2_prof_cnt[best],
-		    op2_prof_cnt[best] * 100u / op2_prof_bb_kernel);
-		op2_prof_cnt[best] = 0;
+		op2_prof_kernel[w] = op2_prof_user[w] = op2_prof_lost[w] = 0;
 	}
-	for (int i = 0; i < OP2_PROF_N; i++) {   /* start again (a few samples racing this are lost: fine) */
-		op2_prof_cnt[i] = 0;
-		op2_prof_pc[i] = 0;
-	}
-	op2_prof_bb_kernel = op2_prof_bb_user = op2_prof_other = op2_prof_lost = 0;
+	op2_prof_other = 0;
+	op2_sc_report();
 }
 
 static void
