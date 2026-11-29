@@ -9,6 +9,10 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HAKIOS=$ROOT/reference/hakios-xnu-kernel
+# the libdrm stand-in: hakios-drm/ (hakios-xnu-kernel 02a3784c, 2026-11-11, metal/tools/mesa: the checkout used since the
+# 2026-11-28 loss, where the file is hakios_drm.c) or darwin-drm/ (later commits); freedreno-darwin.patch names src/<dir>
+if [ -d "$HAKIOS/tools/mesa/darwin-drm" ]; then DRM=darwin-drm; else DRM=hakios-drm; fi
+DRMC=$(cd "$HAKIOS/tools/mesa/$DRM" 2>/dev/null && ls *.c 2>/dev/null | head -1)   # hakios.drm.c, hakios_drm.c or darwin_drm.c
 VERSION=25.0.7
 SHA256=592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
 source "$ROOT/tools/env.sh"
@@ -23,7 +27,22 @@ cd "$B"
 # the same patches as the phone build of hakios: their tools/mesa/*.patch except turnip (no Vulkan here) and
 # osmesa's ES profile (no OSMesa here), and ours (tools/mesa-op2)
 HPATCH="$HAKIOS/tools/mesa/air-frontend.patch $HAKIOS/tools/mesa/air-ir3.patch $HAKIOS/tools/mesa/freedreno-darwin.patch $(ls "$HAKIOS"/tools/mesa/ir3-*.patch)"
-PATCHES=$(cat $HPATCH "$HAKIOS"/tools/mesa/hakios-drm/* "$ROOT"/tools/mesa-op2/*.patch | shasum -a 256 | cut -d' ' -f1)
+PATCHES=$(cat $HPATCH "$HAKIOS"/tools/mesa/$DRM/* "$ROOT"/tools/mesa-op2/*.patch | shasum -a 256 | cut -d' ' -f1)
+# Our patches (tools/mesa-op2). air-run-op2.patch only adds test options to hakios's air_run (--blend, --size, --rt);
+# op2mtl does not use air_run.c, and since the 2026-11-28 loss the hakios checkout is 4be2df47, which it does not fit:
+# skipped with a warning when it does not apply. Any other patch that does not apply stops the build.
+op2_patch() {
+	if patch --dry-run -s -d "$SRC" -p1 < "$1" > /dev/null 2>&1; then
+		echo "patch (op2): $(basename "$1")"
+		patch -s --no-backup-if-mismatch -d "$SRC" -p1 < "$1"
+	elif [ "$(basename "$1")" = air-run-op2.patch ]; then
+		echo "patch (op2): $(basename "$1"): does not apply to this hakios checkout; skipped (air_run test options only)"
+	else
+		echo "patch (op2): $(basename "$1"): does not apply" >&2
+		patch --dry-run -d "$SRC" -p1 < "$1" >&2 || true
+		return 1
+	fi
+}
 if [ ! -d "$SRC" ] || [ "$(cat "$SRC/.op2-patches" 2>/dev/null)" != "$PATCHES" ]; then
 	if [ ! -f mesa-$VERSION.tar.xz ]; then
 		cp "$ROOT/out/mesa-host/mesa-$VERSION.tar.xz" . 2>/dev/null ||
@@ -33,13 +52,13 @@ if [ ! -d "$SRC" ] || [ "$(cat "$SRC/.op2-patches" 2>/dev/null)" != "$PATCHES" ]
 	rm -rf "$SRC" build
 	tar xJf mesa-$VERSION.tar.xz
 	for p in $HPATCH; do echo "patch: $(basename "$p")"; patch -s --no-backup-if-mismatch -d "$SRC" -p1 < "$p"; done
-	cp -r "$HAKIOS/tools/mesa/hakios-drm" "$SRC/src/hakios-drm"
+	cp -r "$HAKIOS/tools/mesa/$DRM" "$SRC/src/$DRM"
 	# our kernel's service
-	sed -i '' 's/#define HAKIOS_GPU_SERVICE     "HakiosGPU"/#define HAKIOS_GPU_SERVICE     "OP2GPU"/' "$SRC/src/hakios-drm/hakios.drm.c"
-	grep -q '"OP2GPU"' "$SRC/src/hakios-drm/hakios.drm.c"
+	sed -i '' 's/#define HAKIOS_GPU_SERVICE     "HakiosGPU"/#define HAKIOS_GPU_SERVICE     "OP2GPU"/' "$SRC/src/$DRM/$DRMC"
+	grep -q '"OP2GPU"' "$SRC/src/$DRM/$DRMC"
 	rm -rf "$SRC/src/compiler/air"
 	cp -r "$HAKIOS/tools/mesa/air" "$SRC/src/compiler/air"
-	for p in "$ROOT"/tools/mesa-op2/*.patch; do echo "patch (op2): $(basename "$p")"; patch -s --no-backup-if-mismatch -d "$SRC" -p1 < "$p"; done
+	for p in "$ROOT"/tools/mesa-op2/*.patch; do op2_patch "$p"; done
 	echo "$PATCHES" > "$SRC/.op2-patches"
 fi
 # G5: the Metal driver core (userland/op2mtl), copied in on every run so an edit there is a ninja rebuild
@@ -94,14 +113,18 @@ INI
 	-Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-vdpau=disabled -Dgallium-va=disabled \
 	-Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false > meson-setup.log 2>&1 || { tail -30 meson-setup.log; exit 1; }
 
-ninja -C build src/gallium/drivers/freedreno/air_run > ninja.log 2>&1 || { grep -m10 -B2 -A10 "error" ninja.log; exit 1; }
-cp build/src/gallium/drivers/freedreno/air_run out/air_run
-strip -x out/air_run
-codesign -s - -i com.apple.tzinit --force out/air_run
-echo "mesa-ios.sh: $B/out/air_run ($(stat -f %z out/air_run) bytes)"
+# air_run: hakios's test program, not needed by op2mtl; a failure here is reported, not fatal
+if ninja -C build src/gallium/drivers/freedreno/air_run > ninja.log 2>&1; then
+	cp build/src/gallium/drivers/freedreno/air_run out/air_run
+	strip -x out/air_run
+	codesign -s - -i com.apple.tzinit --force out/air_run
+	echo "mesa-ios.sh: $B/out/air_run ($(stat -f %z out/air_run) bytes)"
+else
+	echo "mesa-ios.sh: air_run did not build (ninja.log); going on to op2mtl" >&2
+fi
 # the phone's copy is rewritten in place (tools/op2hfs.py), which cannot grow a file: say when it would not fit
 ONDEV=9414816
-[ "$(stat -f %z out/air_run)" -le $ONDEV ] || echo "mesa-ios.sh: WARNING: bigger than the phone's /usr/local/bin/op2-air-run ($ONDEV bytes)"
+[ ! -f out/air_run ] || [ "$(stat -f %z out/air_run)" -le $ONDEV ] || echo "mesa-ios.sh: WARNING: bigger than the phone's /usr/local/bin/op2-air-run ($ONDEV bytes)"
 
 # G5: op2mtl.dylib (-> /usr/local/lib/op2mtl.dylib, a 24 MiB slot: tools/rootfs_g5.py) and its test
 ninja -C build src/gallium/drivers/freedreno/op2mtl.dylib src/gallium/drivers/freedreno/op2mtl_test \

@@ -4,6 +4,29 @@ Read first: docs/AUDIT-2026-11-11.md (what was wrong + fixes), docs/GPU-PLAN.md 
 docs/HANDOVER_KNOWLEDGE_BASE.md is the PREVIOUS agent's handover: useful facts, but several
 claims were wrong ("0 crashes", "verified" milestones driven by a scripted fake user).
 
+## State 2026-11-29 (first session on the Mac; build: Ventura 13.6 + Xcode 10.3, MacPorts clang-15/llvm-15 for the shim)
+- Display: tear check ON (OP2Framebuffer op2_fb_te_setup: GPIO 10 TE, ping-pong 0 sync like Linux, self-test on the
+  INT_COUNT line counter, off again if no TE; op2te=0); kicks 33.4 ms apart with TE (30 fps cap, 60 needs kicks timed
+  to TE). Boot progress bar drawn into the back buffer and flipped. Both together: no stripes (user, camera).
+- GPU userland was missing on this rootfs (no OP2Metal.bundle, no /usr/local): CA drew on the CPU (backboardd 200%+,
+  30 fps, heat) and QuartzCore's snapshot path crashed on the NULL Metal device (0x1852f7648; tools/hunkQC.py's
+  trampoline does NOT fit this cache). Now the kernel installs it before launchd (op2_shell_sync.c op2_gpu_sync,
+  folders via vfs_syscalls.c op2_kernel_mkdir; op2gpu_sync=0): OP2Metal.bundle + op2mtl.dylib (tools/mesa-host.sh,
+  mesa-ios.sh against hakios-xnu-kernel 02a3784c metal/tools/mesa, our tools/mesa-op2 patches unchanged). Result:
+  GPU compositing, ~43 fps, no app-exit crash. Open: 3 QuartzCore pipelines "not on the GPU" (downsample_4,
+  narrow_blur_23, an uber variant): lock-screen wallpaper black when blurred, slow shut-down screen; syslogd at a full
+  core from UI start; assistivetouchd SIGSEGV in IOKit (unslid 0x18115c860).
+- Input: each HID client but backboardd gets a private empty queue (OP2Digitizer.cpp op2_hid_private_queue; SpringBoard
+  and ioupsd took events before); Home posted once (was twice); Home strip x 330..750; tap-to-wake + second press opens
+  the lock screen (OP2I2C, op2wakeunlock=0); iOS's display-sleep request answered with a Home press 0.3 s later
+  (op2nosleep=0); 5 Home presses on a stuck screen and a frozen-UI watchdog restart backboardd, armed per backboardd
+  instance (op2respring=0 / op2freeze=0).
+- CPU: idle governor (OP2Framebuffer op2_gov_thread, op2gov=0): 768 MHz at LK's voltage after 2 s idle, 1536 on touch
+  or frame; thermal still flaps at 70 C when busy. Profiler (op2_snapshot.c, op2prof=0) samples backboardd's PCs;
+  OP2 TOP's (kN) split is unreliable (user time counted as system).
+- op2netd: alerts for connected / lost / could not join (CFUserNotification; page switch). Host tests run on macOS.
+- tools/camgrab: frames of the phone's screen from an iPhone camera app (Iriun 1080p, telephoto 2x).
+
 ## Hard safety rules
 - Volume/Power buttons are broken **on our unit** — never rely on them here. A unit with working
   buttons is fine (they behave normally); the BCB-cookie + deadline rules below apply either way.
@@ -11,7 +34,7 @@ claims were wrong ("0 crashes", "verified" milestones driven by a scripted fake 
 - Keep the BCB cookie armed (tools/boot-daily.sh does it) so every reset lands in TWRP.
 - Every boot image must have op2_deadline (the only escape from a hang; HW watchdog strands the phone).
 - Don't touch CPU voltage beyond the stock values in op2_cpu_boost (APC0 1.145 V, MX super-turbo).
-- Kernel source under xnu/ is gitignored: back up before editing (kernel-backup/), or track with git add -f.
+- The kernel source (xnu/) is tracked in this repo: back up a file before editing it (kernel-backup/<round>/pre/).
 
 ## Loop
     bash tools/round.sh            # build + RAM-boot + wait for reset + save log (DEADLINE=900 default)
@@ -76,7 +99,8 @@ delegation refusals (dasd) and code-signing "allowing" page notes not logged at 
   IO80211Interface to be published; only ioctl SIOCGIFMEDIA (lo0: EOPNOTSUPP) = how it finds a Wi-Fi interface. The
   ioctl trace dedupes per interface name too. S1 (op2wifid=2, run 2026-11-27): OP2Wifid.cpp publishes a stand-in
   IO80211Interface (BSD Name wl0, IOMACAddress) when the manager comes up; wifid read "BSD Name" and stopped (wl0 did
-  not exist until step 8). S2 (op2wifid=2, not run yet): OP2Wifid.cpp creates wl0 first (op2_wlan_attach, down);
+  not exist until step 8). S2 (op2wifid=2, run 2026-11-28: that boot froze, Apple's wifid at 99% CPU from 23 s, before the stand-in at 136 s;
+  cause open; op2wifid=1 boots normally): OP2Wifid.cpp creates wl0 first (op2_wlan_attach, down);
   op2_wlan.c gives it IFNET_SUBFAMILY_WIFI + SIOCGIFMEDIA = IFM_IEEE80211 (IFM_ACTIVE while connected);
   kern_newsysctl.c traces wifid's sysctls ("OP2 WIFID: sysctl <mib> -> error", 60 max).
   Bluetooth: OP2Wifi.cpp, boot-arg bt=1 probe / bt=2 step 1 (out of reset, chip seen on the UART pins), run before
@@ -84,7 +108,7 @@ delegation refusals (dasd) and code-signing "allowing" page notes not logged at 
   pull-down; likely left on by Android) but silent after our reset: 1 s, then cold starts silent for 5 s, also with
   WLAN_EN high. Wi-Fi fine with BT held in reset, BUT a BT reset toggle + 5 s wait inside Wi-Fi's bringup() (after
   WLAN_EN, before PCIe) broke PCIe link training: never touch BT between WLAN_EN and the PCIe link. Retry removed.
-  bt=3 = step 2 (not run yet): bt_step2() clocks the UART (vote 0x1484 b15; RCG 0x0a4c ROOT_EN, M 192 N ~(15625-192)
+  bt=3 = step 2 (2026-11-28: FAILS, no byte from the chip at 115200; next the 32 kHz sleep clock): bt_step2() clocks the UART (vote 0x1484 b15; RCG 0x0a4c ROOT_EN, M 192 N ~(15625-192)
   D ~15625 CFG 0x2101 = GPLL0/1 dual edge -> 7.3728 MHz; CBCR 0x0a44), pins 45-48 func 2 16 mA, UART_DM v1.4 offsets
   (msm_serial_hs_hwreg.h: CSR a0 SR a4 CR a8 IMR b0 ISR b4 TF 100 RF 140 NCF_TX 40 DMRX 34 RXFS 50), CSR 0xCC = 115200,
   MR2 0x34, MR1 0 (RFR by command 0xD0), polled; chip reset released after; logs bytes by itself, to EDL getver
@@ -121,7 +145,10 @@ delegation refusals (dasd) and code-signing "allowing" page notes not logged at 
   op2path (Network.framework path), op2js (JavaScriptCore), op2mc (restrictions), op2kill, op2reboot,
   op2inject/op2probe/op2crash (load a dylib into a running process; Safari probe; crash reports), op2tone (audio).
 - Open: partial frames while scrolling (recheck with dbl=1), logd SIGBUS/SIGSEGV loop (stack probe),
-  Spotlight extensions SIGABRT loop, occasional SpringBoard SIGSEGV, no RTC.
+  Spotlight extensions SIGABRT loop, occasional SpringBoard SIGSEGV, no RTC yet: the clock starts at a fixed date
+  (OP2PlatformExpert.cpp sGMTBaseSec) + uptime. RTC = PM8994 SID 0 0x6000 (qcom,qpnp-rtc, write locked: RTC + saved
+  offset, as Android). Step 1 PASSES (2026-11-28): OP2Battery.cpp reads it (CTRL +0x46, seconds +0x48) at start
+  and twice 30 s apart, "OP2 RTC:" lines + kept log; sets nothing; op2rtc=0 off. README "Clock (RTC)".
 - 2026-11-14..16 another agent injected lib_op2_springboard/lib_op2_app_fix into SpringBoard via the
   xpcd cache, patched SpringBoard, and made the slow bilinear downsampler + 1242x2208 carveout surfaces.
   All reverted 2026-11-17 (phone: stock SpringBoard, xpcd_cache = backup/rootfs/xpcd_cache.dylib.op2shell,

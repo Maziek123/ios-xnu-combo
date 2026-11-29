@@ -1580,6 +1580,11 @@ sleh_irq(arm_saved_state_t *state)
 		if (intid == op2_vtimer_intid) {
 			sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
 			cdp->cpu_decrementer = -1; // Large
+			{
+				/* kernel profiler (op2_snapshot.c op2_prof_sample): where the CPU was when the timer fired */
+				extern void op2_prof_sample(uint64_t pc, int kernel);
+				op2_prof_sample(get_saved_state_pc(state), PSR64_IS_KERNEL(get_saved_state_cpsr(state)) ? 1 : 0);
+			}
 
 			static uint64_t op2_timer_ticks = 0;
 			op2_timer_ticks++;

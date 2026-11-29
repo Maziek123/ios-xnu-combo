@@ -13,6 +13,23 @@ import os
 import struct
 import subprocess
 import sys
+import glob
+import shutil
+
+
+def find_llvm_tool(name):
+    """PATH first, then Homebrew's llvm, then MacPorts' llvm-NN (newest first)."""
+    found = shutil.which(name)
+    if found:
+        return found
+    candidates = ["/opt/homebrew/opt/llvm/bin/" + name, "/usr/local/opt/llvm/bin/" + name]
+    ports = glob.glob("/opt/local/libexec/llvm-*/bin/" + name)
+    ports.sort(key=lambda p: int(p.split("/llvm-")[1].split("/")[0]) if p.split("/llvm-")[1].split("/")[0].isdigit() else 0,
+               reverse=True)
+    for c in candidates + ports:
+        if os.path.exists(c):
+            return c
+    sys.exit("shim/build.py: %s not found (MacPorts: sudo port install clang-15 llvm-15)" % name)
 
 
 def main():
@@ -66,13 +83,11 @@ def main():
 
     print("[2/5] Linking shim.elf with ld.lld...")
     subprocess.run([
-        "ld.lld", "-T", shim_ld, start_o, main_o, console_o, fdt_o, loader_o, sdhci_o, "-o", shim_elf
+        find_llvm_tool("ld.lld"), "-T", shim_ld, start_o, main_o, console_o, fdt_o, loader_o, sdhci_o, "-o", shim_elf
     ], check=True)
 
     print("[3/5] Extracting raw binary with llvm-objcopy...")
-    objcopy = "/opt/homebrew/opt/llvm/bin/llvm-objcopy"
-    if not os.path.exists(objcopy):
-        objcopy = "llvm-objcopy"
+    objcopy = find_llvm_tool("llvm-objcopy")
     subprocess.run([
         objcopy, "-O", "binary", shim_elf, shim_bin
     ], check=True)

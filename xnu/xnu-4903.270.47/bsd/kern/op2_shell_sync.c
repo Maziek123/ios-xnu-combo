@@ -50,6 +50,19 @@ __asm__(".section __TEXT,__const\n.p2align 4\n.globl _op2_netd_blob\n_op2_netd_b
         ".incbin \"" OP2_NETD_BLOB_PATH "\"\n.text\n");
 extern const unsigned char op2_netd_blob[];
 #endif
+/* the GPU userland (tools/build-xnu.sh: OP2Metal.bundle, op2mtl.dylib), installed by op2_gpu_sync */
+struct op2_gpu_file {
+	const char *path;
+	const unsigned char *blob;
+	uint32_t len;
+	const char *sha;
+	int mode;
+};
+#if __has_include("op2_gpu_blob.h")
+#include "op2_gpu_blob.h"
+#endif
+static char gpu_result[192] = "no GPU userland built into this kernel (userland/OP2Metal/build.sh, tools/mesa-ios.sh)";
+int op2_kernel_mkdir(const char *path, int mode);   /* bsd/vfs/vfs_syscalls.c */
 
 #define CHUNK (64u * 1024u)
 #define NETD_FROM "/usr/sbin/wifid"
@@ -60,7 +73,7 @@ static char netd_result[192] = "no op2netd built into this kernel (tools/build-x
 static int netd_ready;            /* /usr/sbin/op2netd is the kernel's copy: redirect wifid */
 static unsigned netd_redirects;
 
-#if defined(OP2_SHELL_BLOB_LEN) || defined(OP2_NETD_BLOB_LEN)
+#if defined(OP2_SHELL_BLOB_LEN) || defined(OP2_NETD_BLOB_LEN) || defined(OP2_GPU_FILES)
 /* compare the file's first len bytes with blob: 1 same, 0 different, -errno */
 static int
 same(vnode_t vp, vfs_context_t ctx, char *buf, const unsigned char *blob, uint32_t len)
@@ -143,6 +156,48 @@ done:
 }
 #endif
 
+/*
+ * The GPU userland (G5). Metal finds the GPU through the accelerator's MetalPluginName ("OP2Metal",
+ * iokit/Kernel/arm/OP2Framebuffer.cpp): /System/Library/Extensions/OP2Metal.bundle, which loads the driver core
+ * /usr/local/lib/op2mtl.dylib (Mesa fd4 + the AIR front end). The rootfs on the phone since 2026-11-28 has neither
+ * (and no /usr/local): Metal had no device, so CoreAnimation drew on the CPU (backboardd 200%+ CPU, 30 fps, the
+ * throttle) and its app-switcher snapshot path dereferenced the NULL device (QuartzCore 0x1852f7648). Installed
+ * here like op2netd: folders made when missing, each file created or brought to the kernel's copy, read back.
+ * Boot-arg op2gpu_sync=0: left as it is. metal=0 still draws on the CPU whatever is installed.
+ */
+static void
+op2_gpu_sync(void)
+{
+#ifdef OP2_GPU_FILES
+	uint32_t en = 1;
+	PE_parse_boot_argn("op2gpu_sync", &en, sizeof(en));
+	if (!en) {
+		snprintf(gpu_result, sizeof(gpu_result), "op2gpu_sync=0: the GPU userland left as it is");
+		KLOG("OP2 SHELL: %s\n", gpu_result);
+		return;
+	}
+	static const char *const dirs[] = { "/usr/local", "/usr/local/lib", "/System/Library/Extensions/OP2Metal.bundle" };
+	for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+		int err = op2_kernel_mkdir(dirs[i], 0755);
+		if (err != 0 && err != EEXIST) {
+			KLOG("OP2 SHELL: GPU: cannot make %s (errno %d)\n", dirs[i], err);
+		} else if (err == 0) {
+			KLOG("OP2 SHELL: GPU: made %s\n", dirs[i]);
+		}
+	}
+	unsigned ok = 0;
+	char out[192];
+	for (unsigned i = 0; i < OP2_GPU_FILES; i++) {
+		const struct op2_gpu_file *f = &op2_gpu_files[i];
+		ok += sync_file("GPU file", f->path, f->blob, f->len, f->sha, 1, out, sizeof(out));
+	}
+	snprintf(gpu_result, sizeof(gpu_result), "GPU userland: %u of %u files are the kernel's", ok, OP2_GPU_FILES);
+	KLOG("OP2 SHELL: %s\n", gpu_result);
+#else
+	KLOG("OP2 SHELL: %s\n", gpu_result);
+#endif
+}
+
 void
 op2_shell_sync(void)
 {
@@ -173,6 +228,7 @@ op2_shell_sync(void)
 #else
 	KLOG("OP2 SHELL: %s\n", netd_result);
 #endif
+	op2_gpu_sync();
 }
 
 /* exec_save_path(): launchd starting /usr/sbin/wifid gets /usr/sbin/op2netd (not op2netd's own exec of wifid).
@@ -229,6 +285,33 @@ op2_shell_status(char *out, size_t n)
 	snprintf(out, n, "%s; op2-air-run %s | op2netd: %s; wifid starts redirected %u time(s), op2netd %s", shell_result,
 	    sh ? "running" : "NOT running", netd_result, netd_redirects,
 	    nd ? "running (publishes to configd)" : "NOT running");
+}
+
+/*
+ * op2_respring: restart the UI when it stopped drawing. OP2Digitizer.cpp calls it (from a thread call) after 5 Home
+ * presses within 4 s while no frame came for 3 s. backboardd gets SIGKILL; launchd starts it again, and SpringBoard
+ * with it, as after one of its crashes (the UI is back within about a minute). 1: killed.
+ */
+extern void psignal(struct proc *p, int signum);
+int op2_respring(char *out, size_t n);
+
+int
+op2_respring(char *out, size_t n)
+{
+	int pid = running("backboardd");
+	if (pid <= 0) {
+		snprintf(out, n, "no backboardd running");
+		return 0;
+	}
+	proc_t p = proc_find(pid);
+	if (p == PROC_NULL) {
+		snprintf(out, n, "backboardd (pid %d) already gone", pid);
+		return 0;
+	}
+	psignal(p, SIGKILL);
+	proc_rele(p);
+	snprintf(out, n, "backboardd (pid %d) killed; launchd starts it and SpringBoard again", pid);
+	return 1;
 }
 
 #endif /* ARM64_BOARD_CONFIG_MSM8994 */

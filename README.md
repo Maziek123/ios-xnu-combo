@@ -27,7 +27,7 @@ clone it to `xnu/xnu-4903.270.47` inside this checkout.
 | Safari | Loads sites over HTTPS with JavaScript (JIT on): Google, Wikipedia, YouTube, apple.com (heavy sites still rough) | photos on the phone |
 | **Wi-Fi (QCA6174 on PCIe)** | **iOS uses it: Safari over Wi-Fi**, networks chosen on the phone (`wifi=12`, a page at `http://127.0.0.1:8080`: join, details, per-network IPv4/DNS settings); fast.com 8 Mbit/s down, 21 up. Scan, join, WPA2, DHCP, then `wl0`, a network interface iOS routes through, all encrypted by the chip. Still 802.11g rates, polled; no status-bar icon yet ([below](#wi-fi-bring-up-step-by-step)) | `OP2 WIFI: 8: STEP 8 PASS` and `op2netd: wl0 published` |
 | Bluetooth (same chip, over a UART) | Step 1 (`bt=2`, [below](#bluetooth-bring-up)): the chip was once found running on its UART lines, but after our reset it stays silent (5 s, also with WLAN_EN high) | `OP2 BT: RESULT` |
-| Not working yet | Bluetooth beyond step 1, the Wi-Fi icon and Settings' Wi-Fi switch (iOS's own `wifid` sees no Wi-Fi hardware), RTC (clock does not keep time) | [docs/NEXT-PLAN.md](docs/NEXT-PLAN.md) |
+| Not working yet | Bluetooth beyond step 1, the Wi-Fi icon and Settings' Wi-Fi switch (iOS's own `wifid` sees no Wi-Fi hardware), RTC (clock does not keep time yet; step 1 reads it, README "Clock (RTC)") | [docs/NEXT-PLAN.md](docs/NEXT-PLAN.md) |
 | Known issues | brief pale/partial frames while scrolling; logd SIGBUS/SIGSEGV loop, Spotlight extensions SIGABRT loop, occasional SpringBoard SIGSEGV | [CLAUDE.md](CLAUDE.md) |
 
 Between 2026-11-14 and 11-16 another AI agent worked on this tree. Its SpringBoard injection (a 2048 game inside
@@ -256,7 +256,7 @@ kept log: the IOKit classes and paths it looks up or waits for, what it opens, t
 - **S1** (`op2wifid=2`, 2026-11-27): when the Wi-Fi manager comes up, the kernel publishes a stand-in
   `IO80211Interface` (`iokit/Kernel/arm/OP2Wifid.cpp`: BSD name `wl0`, the chip's MAC). On the phone `wifid` read its
   `BSD Name` at once and then did nothing more: `wl0` itself only appeared at step 8, after the first join.
-- **S2** (`op2wifid=2`, not run yet): `wl0` is created (down, no address) just before the stand-in is published, as a
+- **S2** (`op2wifid=2`, run 2026-11-28; that boot froze with Apple's wifid at 99% CPU from 23 s on, before the stand-in existed at 136 s, so the cause is open; `op2wifid=1` boots normally): `wl0` is created (down, no address) just before the stand-in is published, as a
   Wi-Fi interface (XNU's `IFNET_SUBFAMILY_WIFI`, functional type "Wi-Fi infrastructure") that answers `SIOCGIFMEDIA`
   with 802.11 (active while connected). The trace also logs `wifid`'s sysctls (interface lists and indexes go
   through them). Without the boot-arg, `wl0` is as before.
@@ -272,10 +272,24 @@ kept log; works with or without `wifi=`.
 |---|---|---|---|
 | probe | 1 | Reads the pins, the reset line, the supplies and the UART's clocks (its registers only if those run) | not run yet |
 | **1** out of reset | 2 | Supplies on; RX and CTS as plain inputs (pulled down / up); 200 ms watching the lines as found; reset low 50 ms, then high, 5 s watching for the chip's TX going high (idle) and its RTS going low (ready); back in reset | **FAIL so far.** First run (2026-11-27): the chip was found running (reset line already high, RX at 1 against a pull-down: its TX idling, so pin 46 is its TX; probably left on by an earlier Android boot), but after a reset nothing for 1 s. Two more runs started it cold (reset low, `bt_vreg` off): nothing in 5 s, nor in 5 s after Wi-Fi raised WLAN_EN. That retry, done inside Wi-Fi's power-up, broke Wi-Fi's PCIe link training for that boot, so it is removed. The device tree asks for nothing more than these supplies and the reset line. |
-| **2** talk to it | 3 | The UART clocked (BLSP2 AHB vote; UART2 clock 7.3728 MHz = GPLL0 × 192/15625), pins 45-48 on function 2, UART_DM v1.4 at 115200 8N1, polled, our RFR asserted. Chip held in reset while that is set up, then released: 500 ms of whatever it sends by itself, then Qualcomm's "get version" (`01 00 fc 01 19`, what Linux's `hci_qca` sends first) and HCI Reset (`01 03 0c 00`; the answer is `04 0e 04 01 03 0c 00`), all logged in hex. Back in reset. Runs instead of step 1. | not run yet |
+| **2** talk to it | 3 | The UART clocked (BLSP2 AHB vote; UART2 clock 7.3728 MHz = GPLL0 × 192/15625), pins 45-48 on function 2, UART_DM v1.4 at 115200 8N1, polled, our RFR asserted. Chip held in reset while that is set up, then released: 500 ms of whatever it sends by itself, then Qualcomm's "get version" (`01 00 fc 01 19`, what Linux's `hci_qca` sends first) and HCI Reset (`01 03 0c 00`; the answer is `04 0e 04 01 03 0c 00`), all logged in hex. Back in reset. Runs instead of step 1. | **fails** (2026-11-28: UART up at 7.3728 MHz, no byte from the chip by itself or to either command, CTS 1; next: the 32 kHz sleep clock) |
 
 Next: if step 2 gets no answer, the 32 kHz sleep clock the chip may need; if it answers, Qualcomm's patch and
 configuration download (step 3), then scanning; the phone's own page (op2netd) for pairing, as for Wi-Fi.
+
+### Clock (RTC)
+
+Today the kernel's clock starts every boot at a fixed date (`sGMTBaseSec` in OP2PlatformExpert.cpp) plus uptime,
+and is only right once iOS sets it over the network. The phone does have a clock that keeps counting while the
+battery is connected: the PM8994's RTC (SPMI slave 0, `0x6000`; the phone's device tree: `qcom,qpnp-rtc`,
+`qcom,qpnp-rtc-write = <0>`). Writing it is locked, and Android's boot log shows it at 3520 s (it counts from when
+the power chip came up, not from 1970), so like Android we will keep an offset: real time = RTC + offset, the offset
+saved when the network time is known.
+
+| Step | What it does | State |
+|---|---|---|
+| **1** read it | OP2Battery reads the RTC (control `+0x46`, bit 7 = running; seconds `+0x48`, 4 bytes, read again if a carry tore them, as Linux's `qpnp-rtc`) at start and in its next two 30 s polls; `OP2 RTC:` lines, also in the kept log. Nothing is set. Boot-arg `op2rtc=0` off | **passes** (2026-11-28 23:16: running, raw 187893 s, both checks "counting 1 s/s"; RTC + the saved offset gave the boot time to within seconds) |
+| 2 use it | The calendar from RTC + a saved offset; op2netd saves the offset after a network time sync | after step 1 |
 
 ---
 

@@ -88,7 +88,7 @@ Each entry describes:
   The system currently runs dual-core on the Little cluster (`CPU 0 + CPU 1`). Cores 2–7 remain offline. Wall clock time initializes to Unix epoch or build timestamp until the PM8994 SPMI RTC driver is implemented.
 - **Condition for Removal:**  
   - Scale SMP to 4 cores on the Little cluster (`CPU 0-3`) and subsequently to the Big cluster.
-  - Write an SPMI RTC driver matching Qualcomm PM8994 RTC (`0x02005000`) to back `IORTC` with real wall-clock hardware registers.
+  - Write an SPMI RTC driver matching Qualcomm PM8994 RTC (SPMI slave 0, `0x6000`; writing locked, so RTC + saved offset; README "Clock (RTC)", step 1 read-only since 2026-11-28) to back `IORTC` with real wall-clock hardware registers.
 
 ---
 

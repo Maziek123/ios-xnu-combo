@@ -5,3 +5,17 @@
 # op2shell built into the kernel (tools/build-xnu.sh)
 /xnu/xnu-4903.270.47/bsd/kern/op2_shell_blob.h
 /xnu/xnu-4903.270.47/bsd/kern/op2_netd_blob.h
+/xnu/xnu-4903.270.47/bsd/kern/op2_gpu_blob.h
+# local only (2026-11-29): round logs and camera frames (network names, the phone's MAC), backups read from the phone
+/logs/
+/backup/
+# fetched or built, never committed: the hakios checkout (tools/mesa-*.sh), Mesa trees, the kernel build, boot images,
+# OP2Metal's build, the camera tool's app bundle
+/reference/
+/out/mesa-host/
+/out/mesa-ios/
+/out/op2netd/
+/out/xnu-boot.img
+/xnu/xnu-4903.270.47/BUILD/
+/userland/OP2Metal/build/
+/tools/camgrab/camgrab.app/

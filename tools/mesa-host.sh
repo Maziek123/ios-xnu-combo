@@ -12,6 +12,10 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HAKIOS=$ROOT/reference/hakios-xnu-kernel
+# the libdrm stand-in: hakios-drm/ (hakios-xnu-kernel 02a3784c, 2026-11-11, metal/tools/mesa: the checkout used since the
+# 2026-11-28 loss, where the file is hakios_drm.c) or darwin-drm/ (later commits); freedreno-darwin.patch names src/<dir>
+if [ -d "$HAKIOS/tools/mesa/darwin-drm" ]; then DRM=darwin-drm; else DRM=hakios-drm; fi
+DRMC=$(cd "$HAKIOS/tools/mesa/$DRM" 2>/dev/null && ls *.c 2>/dev/null | head -1)   # hakios.drm.c, hakios_drm.c or darwin_drm.c
 VERSION=25.0.7
 SHA256=592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
 B=$ROOT/out/mesa-host
@@ -25,7 +29,22 @@ cd "$B"
 # (ir3_compiler links it). The turnip/osmesa patches are for the phone build and are left out.
 # tools/mesa-op2/*.patch: ours, on top of the front end (iOS 12's AIR), applied to a COPY of it so the hakios
 # checkout stays as fetched.
-PATCHES=$(cat "$HAKIOS"/tools/mesa/air*.patch "$HAKIOS"/tools/mesa/ir3-*.patch "$HAKIOS"/tools/mesa/freedreno-darwin.patch "$HAKIOS"/tools/mesa/hakios-drm/* "$ROOT"/tools/mesa-op2/*.patch 2>/dev/null | shasum -a 256 | cut -d' ' -f1)
+PATCHES=$(cat "$HAKIOS"/tools/mesa/air*.patch "$HAKIOS"/tools/mesa/ir3-*.patch "$HAKIOS"/tools/mesa/freedreno-darwin.patch "$HAKIOS"/tools/mesa/$DRM/* "$ROOT"/tools/mesa-op2/*.patch 2>/dev/null | shasum -a 256 | cut -d' ' -f1)
+# Our patches (tools/mesa-op2). air-run-op2.patch only adds test options to hakios's air_run (--blend, --size, --rt);
+# op2mtl does not use air_run.c, and since the 2026-11-28 loss the hakios checkout is 4be2df47, which it does not fit:
+# skipped with a warning when it does not apply. Any other patch that does not apply stops the build.
+op2_patch() {
+	if patch --dry-run -s -d "$SRC" -p1 < "$1" > /dev/null 2>&1; then
+		echo "patch (op2): $(basename "$1")"
+		patch -s --no-backup-if-mismatch -d "$SRC" -p1 < "$1"
+	elif [ "$(basename "$1")" = air-run-op2.patch ]; then
+		echo "patch (op2): $(basename "$1"): does not apply to this hakios checkout; skipped (air_run test options only)"
+	else
+		echo "patch (op2): $(basename "$1"): does not apply" >&2
+		patch --dry-run -d "$SRC" -p1 < "$1" >&2 || true
+		return 1
+	fi
+}
 if [ ! -d "$SRC" ] || [ "$(cat "$SRC/.air-patches" 2>/dev/null)" != "$PATCHES" ]; then
 	if [ ! -f mesa-$VERSION.tar.xz ]; then
 		mkdir -p dl
@@ -39,13 +58,12 @@ if [ ! -d "$SRC" ] || [ "$(cat "$SRC/.air-patches" 2>/dev/null)" != "$PATCHES" ]
 		echo "patch: $(basename "$p")"
 		patch -s --no-backup-if-mismatch -d "$SRC" -p1 < "$p"
 	done
-	cp -r "$HAKIOS/tools/mesa/hakios-drm" "$SRC/src/hakios-drm"
+	cp -r "$HAKIOS/tools/mesa/$DRM" "$SRC/src/$DRM"
 	rm -rf "$SRC/src/compiler/air"
 	cp -r "$HAKIOS/tools/mesa/air" "$SRC/src/compiler/air"
 	for p in "$ROOT"/tools/mesa-op2/*.patch; do
 		[ -f "$p" ] || continue
-		echo "patch (op2): $(basename "$p")"
-		patch -s --no-backup-if-mismatch -d "$SRC" -p1 < "$p"
+		op2_patch "$p"
 	done
 	echo "$PATCHES" > "$SRC/.air-patches"
 fi

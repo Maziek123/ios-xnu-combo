@@ -72,6 +72,24 @@ extern "C" int op2_temp_max;
 #define OP2_CHGR_STS                0x100Eu
 #define OP2_CHGR_RT_STS             0x1010u
 
+/*
+ * PM8994 (SID 0) RTC, read only (step 1 of RTC support). Phone's device tree: qcom,qpnp-rtc,
+ * rtc_rw@6000, alarm@6100, qcom,qpnp-rtc-write = <0> (writing locked, so Android keeps an offset).
+ * Linux qpnp-rtc.c: CTRL +0x46 (bit 7 = running), READ +0x48 = 4 bytes, seconds little-endian; if
+ * byte 0 went down on a second read the 4 bytes are read again (a carry between the bytes).
+ * Boot-arg op2rtc=0: not read.
+ */
+#define OP2_PM8994_SID              0u
+#define OP2_RTC_RW_BASE             0x6000u
+#define OP2_RTC_ALARM_BASE          0x6100u
+#define OP2_RTC_TYPE                0x04u
+#define OP2_RTC_SUBTYPE             0x05u
+#define OP2_RTC_CTRL                0x46u
+#define OP2_RTC_READ                0x48u
+#define OP2_RTC_CTRL_EN             0x80u
+#define OP2_RTC_LOG(fmt, ...) do { IOLog("OP2 RTC: " fmt "\n", __VA_ARGS__); op2_keep("OP2 RTC: " fmt, __VA_ARGS__); } while (0)
+extern "C" void op2_keep(const char *fmt, ...) __printflike(1, 2);   /* bsd/dev/op2_keeplog.c */
+
 #define OP2_USB_CHGPTH_BASE         0x1300u
 #define OP2_USB_INPUT_STS           0x130Du
 #define OP2_USB_RT_STS              0x1310u
@@ -99,6 +117,11 @@ private:
 	bool                fReal;
 	int                 fLastMode;
 	uint8_t             fLastRegs[8];
+	bool                fRtcOn;           /* op2rtc boot-arg (default 1) */
+	bool                fRtcHave;         /* first RTC read worked */
+	uint32_t            fRtcFirst;        /* RTC seconds at the last read ... */
+	uint64_t            fRtcFirstUp;      /* ... and uptime (s) then */
+	unsigned            fRtcChecks;       /* later checks logged (2 max) */
 
 	void putNumber(const char *key, UInt32 value);
 	void putBool(const char *key, bool value);
@@ -117,6 +140,9 @@ private:
 	bool acquireSram(void);
 	void releaseSram(void);
 	bool readSramData(uint16_t sramAddr, uint8_t *buf, uint32_t len);
+	bool readRtc(uint32_t *secs, uint8_t *ctrl);
+	void rtcStart(void);
+	void rtcCheck(void);
 };
 
 OSDefineMetaClassAndStructors(OP2Battery, IOPMPowerSource);
@@ -168,6 +194,11 @@ OP2Battery::init(OSDictionary *dictionary)
 	fReal = false;
 	fLastMode = -1;
 	memset(fLastRegs, 0xFF, sizeof(fLastRegs));
+	fRtcOn = true;
+	fRtcHave = false;
+	fRtcFirst = 0;
+	fRtcFirstUp = 0;
+	fRtcChecks = 0;
 
 	if (dictionary) {
 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
@@ -471,9 +502,91 @@ OP2Battery::publish(unsigned percent, unsigned mv, int ma, int temp_hundredths,
 	}
 }
 
+static uint64_t
+op2_uptime_s(void)
+{
+	return mach_absolute_time() / 19200000ULL;   /* MSM8994 19.2 MHz generic timer */
+}
+
+bool
+OP2Battery::readRtc(uint32_t *secs, uint8_t *ctrl)
+{
+	uint8_t v[4] = { 0, 0, 0, 0 }, b0 = 0, c = 0;
+	if (!spmiRead(OP2_PM8994_SID, OP2_RTC_RW_BASE + OP2_RTC_CTRL, &c, 1) ||
+	    !spmiRead(OP2_PM8994_SID, OP2_RTC_RW_BASE + OP2_RTC_READ, v, 4) ||
+	    !spmiRead(OP2_PM8994_SID, OP2_RTC_RW_BASE + OP2_RTC_READ, &b0, 1)) {
+		return false;
+	}
+	if (b0 < v[0] && !spmiRead(OP2_PM8994_SID, OP2_RTC_RW_BASE + OP2_RTC_READ, v, 4)) {
+		return false;
+	}
+	*secs = (uint32_t)v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24);
+	*ctrl = c;
+	return true;
+}
+
+void
+OP2Battery::rtcStart(void)
+{
+	int on = 1;
+	(void)PE_parse_boot_argn("op2rtc", &on, sizeof(on));
+	fRtcOn = (on != 0);
+	if (!fRtcOn) {
+		IOLog("OP2 RTC: off (op2rtc=0)\n");
+		return;
+	}
+	uint8_t type = 0, sub = 0, actl = 0, ctrl = 0;
+	uint32_t s = 0;
+	bool idOk = spmiRead(OP2_PM8994_SID, OP2_RTC_RW_BASE + OP2_RTC_TYPE, &type, 1) &&
+	            spmiRead(OP2_PM8994_SID, OP2_RTC_RW_BASE + OP2_RTC_SUBTYPE, &sub, 1);
+	bool aOk = spmiRead(OP2_PM8994_SID, OP2_RTC_ALARM_BASE + OP2_RTC_CTRL, &actl, 1);
+	if (!readRtc(&s, &ctrl)) {
+		OP2_RTC_LOG("PM8994 RTC at SID 0 0x%04x: SPMI read failed (id %s)", OP2_RTC_RW_BASE, idOk ? "ok" : "failed");
+		return;
+	}
+	uint64_t up = op2_uptime_s();
+	fRtcHave = true;
+	fRtcFirst = s;
+	fRtcFirstUp = up;
+	uint64_t before = (s >= up) ? (uint64_t)s - up : 0;
+	OP2_RTC_LOG("PM8994 RTC type 0x%02x subtype 0x%02x ctrl 0x%02x (%s) alarm ctrl %s0x%02x; raw %u s = %ud %02u:%02u:%02u "
+	    "at uptime %llu s, so the counter started ~%llu s (%llud %02lluh) before this boot",
+	    type, sub, ctrl, (ctrl & OP2_RTC_CTRL_EN) ? "running" : "NOT enabled", aOk ? "" : "?", actl,
+	    s, s / 86400u, (s / 3600u) % 24u, (s / 60u) % 60u, s % 60u, (unsigned long long)up, (unsigned long long)before,
+	    (unsigned long long)(before / 86400u), (unsigned long long)((before / 3600u) % 24u));
+}
+
+/* From the battery timer (every 30 s): two checks that the counter moves at 1 s per second. */
+void
+OP2Battery::rtcCheck(void)
+{
+	if (!fRtcOn || !fRtcHave || fRtcChecks >= 2 || op2_uptime_s() - fRtcFirstUp < 20) {
+		return;   /* (start()'s first poll comes right after rtcStart) */
+	}
+	uint32_t s = 0;
+	uint8_t ctrl = 0;
+	if (!readRtc(&s, &ctrl)) {
+		OP2_RTC_LOG("check %u: SPMI read failed", fRtcChecks + 1);
+		fRtcChecks++;
+		return;
+	}
+	uint64_t up = op2_uptime_s() - fRtcFirstUp;
+	int64_t d = (int64_t)s - (int64_t)fRtcFirst;
+	int64_t err = d - (int64_t)up;
+	const char *verdict = (d == 0) ? "STOPPED" : (d < 0) ? "WENT BACK (reset?)" :
+	    (err >= -2 && err <= 2) ? "counting 1 s/s" : "odd rate";
+	fRtcChecks++;
+	fRtcFirst = s;                 /* the next check compares with this one */
+	fRtcFirstUp += up;
+	OP2_RTC_LOG("check %u: raw %u s, %+lld s over %llu s of uptime, ctrl 0x%02x: %s",
+	    fRtcChecks, s, (long long)d, (unsigned long long)up, ctrl, verdict);
+}
+
 void
 OP2Battery::poll(void)
 {
+	rtcCheck();
+
 	uint8_t rawSoc = 0;
 	bool external = true, charging = false, full = false;
 	bool socOk = false, chgrOk = false, sramOk = false, sramTempOk = false;
@@ -600,6 +713,8 @@ OP2Battery::start(IOService *provider)
 	int enable = 1;
 	(void)PE_parse_boot_argn("op2battery", &enable, sizeof(enable));
 	fReal = (enable != 0);
+
+	rtcStart();
 
 	/* Probe peripheral subtypes to verify SPMI communication */
 	if (fReal) {

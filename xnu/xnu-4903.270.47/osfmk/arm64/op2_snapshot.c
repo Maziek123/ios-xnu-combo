@@ -238,6 +238,8 @@ struct op2_top_ent {
 	int      pid;
 	uint64_t total;
 	uint64_t delta;
+	uint64_t sys;      /* kernel (system) part of total */
+	uint64_t sdelta;
 	char     name[16];
 };
 static struct op2_top_ent op2_top_cur[OP2_TOP_MAX];
@@ -248,6 +250,98 @@ extern uint64_t op2_emmc_blocks_read(void);
 extern uint64_t op2_emmc_multi_count(void);
 extern void op2_fs_sync(void);
 extern uint32_t op2_cpu_mhz_now;
+
+/*
+ * Kernel profiler (boot-arg op2prof=0: off). On every timer interrupt: if the interrupted code was the kernel and the
+ * current task is backboardd (2026-11-29: 208-232% CPU, almost all kernel time, while drawing at 30 fps), count the
+ * unslid PC in a small open-addressing table; samples in user mode and in other tasks only count in the totals. Every
+ * OP2 TOP interval the 12 hottest PCs are printed ("OP2 PROF:"), then the table starts again. Symbolize on the build
+ * machine: nm -n BUILD/obj/kernel.development.msm8994 (the PCs are unslid, as nm prints them).
+ */
+#define OP2_PROF_N 1024
+static volatile uint64_t op2_prof_pc[OP2_PROF_N];
+static volatile uint32_t op2_prof_cnt[OP2_PROF_N];
+static volatile uint32_t op2_prof_bb_kernel, op2_prof_bb_user, op2_prof_other, op2_prof_lost;
+static int op2_prof_on = -1;
+
+void op2_prof_sample(uint64_t pc, int kernel);
+
+void
+op2_prof_sample(uint64_t pc, int kernel)
+{
+	if (op2_prof_on <= 0) {
+		if (op2_prof_on < 0) {
+			int on = 1;
+			PE_parse_boot_argn("op2prof", &on, sizeof(on));
+			op2_prof_on = on ? 1 : 0;
+		}
+		if (op2_prof_on <= 0) {
+			return;
+		}
+	}
+	task_t t = current_task();
+	char name[20];
+	name[0] = '\0';
+	if (t != kernel_task && t != TASK_NULL && t->bsd_info != NULL) {
+		proc_name_kdp(t, name, sizeof(name));
+	}
+	if (strncmp(name, "backboardd", sizeof(name)) != 0) {
+		OSIncrementAtomic((volatile SInt32 *)&op2_prof_other);
+		return;
+	}
+	if (!kernel) {
+		OSIncrementAtomic((volatile SInt32 *)&op2_prof_bb_user);
+		return;
+	}
+	OSIncrementAtomic((volatile SInt32 *)&op2_prof_bb_kernel);
+	uint64_t u = VM_KERNEL_UNSLIDE(pc);
+	uint32_t h = (uint32_t)((u >> 2) * 2654435761u) % OP2_PROF_N;
+	for (int i = 0; i < 8; i++, h = (h + 1) % OP2_PROF_N) {
+		uint64_t cur = op2_prof_pc[h];
+		if (cur == u) {
+			OSIncrementAtomic((volatile SInt32 *)&op2_prof_cnt[h]);
+			return;
+		}
+		if (cur == 0 && OSCompareAndSwap64(0, u, (volatile UInt64 *)&op2_prof_pc[h])) {
+			OSIncrementAtomic((volatile SInt32 *)&op2_prof_cnt[h]);
+			return;
+		}
+		if (op2_prof_pc[h] == u) {
+			OSIncrementAtomic((volatile SInt32 *)&op2_prof_cnt[h]);
+			return;
+		}
+	}
+	OSIncrementAtomic((volatile SInt32 *)&op2_prof_lost);
+}
+
+static void
+op2_prof_report(void)
+{
+	if (op2_prof_on <= 0 || op2_prof_bb_kernel < 50) {
+		return;   /* nothing worth a line: backboardd was not busy in the kernel */
+	}
+	printf("OP2 PROF: backboardd samples kernel %u user %u; other %u, lost %u\n", op2_prof_bb_kernel,
+	    op2_prof_bb_user, op2_prof_other, op2_prof_lost);
+	for (int k = 0; k < 12; k++) {
+		int best = -1;
+		for (int i = 0; i < OP2_PROF_N; i++) {
+			if (op2_prof_cnt[i] != 0 && (best < 0 || op2_prof_cnt[i] > op2_prof_cnt[best])) {
+				best = i;
+			}
+		}
+		if (best < 0) {
+			break;
+		}
+		printf("OP2 PROF: %2d. 0x%llx %u (%u%%)\n", k + 1, (unsigned long long)op2_prof_pc[best], op2_prof_cnt[best],
+		    op2_prof_cnt[best] * 100u / op2_prof_bb_kernel);
+		op2_prof_cnt[best] = 0;
+	}
+	for (int i = 0; i < OP2_PROF_N; i++) {   /* start again (a few samples racing this are lost: fine) */
+		op2_prof_cnt[i] = 0;
+		op2_prof_pc[i] = 0;
+	}
+	op2_prof_bb_kernel = op2_prof_bb_user = op2_prof_other = op2_prof_lost = 0;
+}
 
 static void
 op2_top_sample(uint64_t interval_abs)
@@ -263,21 +357,26 @@ op2_top_sample(uint64_t interval_abs)
 		if (!t->active) {
 			continue;
 		}
-		uint64_t total;
+		uint64_t total, sys;
 		thread_t th;
 		task_lock(t);
 		total = t->total_user_time + t->total_system_time;
+		sys = t->total_system_time;
 		queue_iterate(&t->threads, th, thread_t, task_threads) {
 			if (th->state & TH_IDLE) {
 				continue;   /* per-CPU idle threads live in kernel_task */
 			}
-			total += timer_grab(&th->user_timer) + timer_grab(&th->system_timer);
+			uint64_t st = timer_grab(&th->system_timer);
+			total += timer_grab(&th->user_timer) + st;
+			sys += st;
 		}
 		task_unlock(t);
 		struct op2_top_ent *e = &op2_top_cur[n++];
 		e->pid = (t->bsd_info != NULL) ? proc_pid_kdp(t) : 0;
 		e->total = total;
 		e->delta = 0;
+		e->sys = sys;
+		e->sdelta = 0;
 		if (t->bsd_info != NULL) {
 			proc_name_kdp(t, e->name, sizeof(e->name));
 		} else {
@@ -292,6 +391,7 @@ op2_top_sample(uint64_t interval_abs)
 		for (int j = 0; j < op2_top_prev_n; j++) {
 			if (op2_top_prev[j].pid == e->pid && e->total >= op2_top_prev[j].total) {
 				e->delta = e->total - op2_top_prev[j].total;
+				e->sdelta = e->sys >= op2_top_prev[j].sys ? e->sys - op2_top_prev[j].sys : 0;
 				break;
 			}
 		}
@@ -299,7 +399,7 @@ op2_top_sample(uint64_t interval_abs)
 	}
 
 	if (op2_top_prev_n > 0 && interval_abs > 0) {
-		char line[256];
+		char line[320];
 		uint64_t blk = op2_emmc_blocks_read();
 		uint64_t mcmd = op2_emmc_multi_count();
 		uint64_t secs = interval_abs / 19200000ULL;
@@ -326,9 +426,15 @@ op2_top_sample(uint64_t interval_abs)
 			if (pct == 0) {
 				break;
 			}
+			uint64_t kpct = (op2_top_cur[best].sdelta * 100ULL) / interval_abs;   /* of it in the kernel */
 			if (len > 0 && len < (int)sizeof(line)) {
-				len += snprintf(line + len, sizeof(line) - len, " %s(%d)=%llu%%",
-				    op2_top_cur[best].name, op2_top_cur[best].pid, pct);
+				if (kpct) {
+					len += snprintf(line + len, sizeof(line) - len, " %s(%d)=%llu%%(k%llu)",
+					    op2_top_cur[best].name, op2_top_cur[best].pid, pct, kpct);
+				} else {
+					len += snprintf(line + len, sizeof(line) - len, " %s(%d)=%llu%%",
+					    op2_top_cur[best].name, op2_top_cur[best].pid, pct);
+				}
 			}
 			op2_top_cur[best].delta = 0;
 		}
@@ -339,6 +445,7 @@ op2_top_sample(uint64_t interval_abs)
 		op2_top_prev[i] = op2_top_cur[i];
 	}
 	op2_top_prev_n = n;
+	op2_prof_report();
 }
 
 /*

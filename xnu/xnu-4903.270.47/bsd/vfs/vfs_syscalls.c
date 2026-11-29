@@ -8379,6 +8379,24 @@ out:
 	return error;
 }
 
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+/*
+ * OnePlus 2 port: a directory from the kernel (bsd/kern/op2_shell_sync.c installs the GPU userland before launchd:
+ * /usr/local/lib, /System/Library/Extensions/OP2Metal.bundle). mkdir(2)'s own path, with a kernel-space path and
+ * the kernel's context. 0 or EEXIST: the directory is there.
+ */
+int op2_kernel_mkdir(const char *path, int mode);
+
+int
+op2_kernel_mkdir(const char *path, int mode)
+{
+	struct vnode_attr va;
+	VATTR_INIT(&va);
+	VATTR_SET(&va, va_mode, mode & ACCESSPERMS);
+	return mkdir1at(vfs_context_kernel(), CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
+}
+#endif
+
 /*
  * mkdir_extended: Create a directory; with extended security (ACL).
  *

@@ -27,6 +27,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <mach/mach_time.h>
 
 #pragma pack(push, 1)
@@ -170,11 +171,14 @@ class OP2DigitizerUserClient : public IOUserClient {
 private:
 	OP2Digitizer *fOwner;
 	task_t        fTask;
+	IOSharedDataQueue *fPrivate;   /* not backboardd: an empty queue of its own (op2_hid_private_queue) */
+	bool fIsBackboardd;
 
 public:
 	virtual bool initWithTask(task_t owningTask, void *securityToken, UInt32 type) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual void free(void) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon) APPLE_KEXT_OVERRIDE;
@@ -221,11 +225,14 @@ class OP2ButtonsUserClient : public IOUserClient {
 private:
 	OP2Buttons *fOwner;
 	task_t      fTask;
+	IOSharedDataQueue *fPrivate;   /* not backboardd: an empty queue of its own (op2_hid_private_queue) */
+	bool fIsBackboardd;
 
 public:
 	virtual bool initWithTask(task_t owningTask, void *securityToken, UInt32 type) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual void free(void) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon) APPLE_KEXT_OVERRIDE;
@@ -359,13 +366,17 @@ OP2Digitizer::free(void)
 extern "C" void op2_digitizer_post(uint32_t touchDown, uint32_t x_fp16, uint32_t y_fp16, uint32_t z_raw);
 extern "C" void op2_home_button_post(uint32_t down);
 
+extern "C" void op2_ui_activity(int press);   /* OP2Framebuffer.cpp: the idle governor and the frozen-UI watchdog */
+
 extern "C" void
 op2_home_button_post(uint32_t down)
 {
+	op2_ui_activity(down != 0);
+	/* Once: postHomeButtonEvent already sends it to OP2Buttons (op2_homepath 1). Sending it here too gave every press
+	 * two DOWNs and two UPs (log: "posted key 0x40 DOWN" twice), the double delivery postHomeButtonEvent warns about. */
 	if (gOP2Digitizer != NULL) {
 		gOP2Digitizer->postHomeButtonEvent(down);
-	}
-	if (gOP2Buttons != NULL) {
+	} else if (gOP2Buttons != NULL) {
 		gOP2Buttons->key(0x0040, down);
 	}
 }
@@ -373,6 +384,9 @@ op2_home_button_post(uint32_t down)
 extern "C" void
 op2_digitizer_post(uint32_t touchDown, uint32_t x_fp16, uint32_t y_fp16, uint32_t z_raw)
 {
+	static uint32_t sPrevDown;   /* moves come through here too: a press is a finger going down */
+	op2_ui_activity(touchDown != 0 && sPrevDown == 0);
+	sPrevDown = touchDown;
 	if (gOP2Digitizer != NULL) {
 		gOP2Digitizer->postDigitizerEvent(touchDown, x_fp16, y_fp16, z_raw, true);
 	}
@@ -450,9 +464,72 @@ OP2Digitizer::postDigitizerEvent(uint32_t touchDown, uint32_t x_fp16, uint32_t y
 	}
 }
 
+/*
+ * Home-press recovery (boot-arg op2respring=0: off). When the UI stops drawing (after an auto-lock wake or an app
+ * exit backboardd can stay stuck until it crashes), 5 Home presses within 4 s while no frame has come for 3 s
+ * restart backboardd (bsd/kern/op2_shell_sync.c op2_respring; launchd brings it and SpringBoard back). Presses
+ * that make the UI draw never trigger it, nor anything before the UI is up (150 frames, again after each restart);
+ * once per 30 s at most.
+ */
+extern "C" uint64_t op2_fb_get_last_present(void);
+extern "C" uint32_t op2_fb_get_present_count(void);
+extern "C" int op2_respring(char *out, size_t n);
+extern "C" void op2_keep(const char *fmt, ...) __printflike(1, 2);   /* bsd/dev/op2_keeplog.c */
+
+static thread_call_t op2_respring_call;
+
+static void
+op2_respring_run(__unused thread_call_param_t a, __unused thread_call_param_t b)
+{
+	char why[120];
+	(void)op2_respring(why, sizeof(why));
+	IOLog("OP2 RESPRING: 5 Home presses in 4 s, no frame for 3 s: %s\n", why);
+	op2_keep("OP2 RESPRING: 5 Home presses in 4 s, no frame for 3 s: %s", why);
+}
+
+static void
+op2_home_recovery(void)
+{
+	static int sOn = -1;
+	static uint64_t sPress[5], sLastFire;
+	static unsigned sN;
+	if (sOn < 0) {
+		sOn = 1;
+		PE_parse_boot_argn("op2respring", &sOn, sizeof(sOn));
+		if (sOn) {
+			op2_respring_call = thread_call_allocate(op2_respring_run, NULL);
+		}
+	}
+	if (!sOn || op2_respring_call == NULL) {
+		return;
+	}
+	uint64_t now = mach_absolute_time(), s4, s3, s30;
+	nanoseconds_to_absolutetime(4 * NSEC_PER_SEC, &s4);
+	nanoseconds_to_absolutetime(3 * NSEC_PER_SEC, &s3);
+	nanoseconds_to_absolutetime(30 * NSEC_PER_SEC, &s30);
+	sPress[sN % 5] = now;
+	sN++;
+	if (sN < 5 || now - sPress[sN % 5] > s4) {   /* sPress[sN % 5]: the oldest of the last 5 */
+		return;
+	}
+	uint64_t last = op2_fb_get_last_present();
+	/* not while the UI is still coming up: the current backboardd must have drawn 150 frames (boot, and every
+	 * restart after a crash, have long gaps without frames) */
+	if (last == 0 || op2_fb_get_present_count() < 150 || now - last < s3 ||
+	    (sLastFire != 0 && now - sLastFire < s30)) {
+		return;
+	}
+	sLastFire = now;
+	sN = 0;
+	thread_call_enter(op2_respring_call);
+}
+
 void
 OP2Digitizer::postHomeButtonEvent(uint32_t down)
 {
+	if (down) {
+		op2_home_recovery();
+	}
 	/*
 	 * Deliver each press ONCE. Posting on both OP2Buttons and the digitizer
 	 * queue made backboardd see two presses -> iOS double-click Home ->
@@ -865,6 +942,20 @@ OP2Digitizer::startTapSequence(uint32_t delayMs)
 }
 
 /* User Client implementation */
+/*
+ * One event queue, one reader. Each process that opens the touchscreen or the Home button service used to get the
+ * same IOSharedDataQueue mapped: backboardd, and SpringBoard (4 times a boot) and ioupsd too. A shared data queue has
+ * one consumer: whichever process dequeued first took the event, so touches and Home presses that SpringBoard's or
+ * ioupsd's HID code read never reached backboardd (missed presses, "registers only while spamming", touches not
+ * counted as activity, 2026-11-29). Real iOS gives each client a queue of its own. Now backboardd gets the queue the
+ * events go into and every other client an empty one of the same size: its HID code runs, it never takes an event.
+ */
+static IOSharedDataQueue *
+op2_hid_private_queue(uint32_t capacity)
+{
+	return IOSharedDataQueue::withCapacity(capacity);
+}
+
 bool
 OP2DigitizerUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type)
 {
@@ -873,6 +964,8 @@ OP2DigitizerUserClient::initWithTask(task_t owningTask, void *securityToken, UIn
 	}
 	fTask = owningTask;
 	fOwner = NULL;
+	fPrivate = NULL;
+	fIsBackboardd = false;
 	return true;
 }
 
@@ -888,7 +981,12 @@ OP2DigitizerUserClient::start(IOService *provider)
 	}
 	char name[32] = {0};
 	proc_selfname(name, sizeof(name));
-	IOLog("OP2 Digitizer: user client started for task %p (%s)\n", (void *)fTask, name);
+	fIsBackboardd = strcmp(name, "backboardd") == 0;
+	if (!fIsBackboardd) {
+		fPrivate = op2_hid_private_queue(16384);
+	}
+	IOLog("OP2 Digitizer: user client started for task %p (%s)%s\n", (void *)fTask, name,
+	    fIsBackboardd ? ": the event queue" : fPrivate ? ": a private empty queue" : ": NO queue");
 	return true;
 }
 
@@ -897,6 +995,13 @@ OP2DigitizerUserClient::stop(IOService *provider)
 {
 	fOwner = NULL;
 	IOUserClient::stop(provider);
+}
+
+void
+OP2DigitizerUserClient::free(void)
+{
+	OSSafeReleaseNULL(fPrivate);
+	IOUserClient::free();
 }
 
 IOReturn
@@ -915,13 +1020,16 @@ OP2DigitizerUserClient::registerNotificationPort(mach_port_t port, UInt32 type, 
 	if (fOwner && fOwner->getQueue()) {
 		char name[32] = {0};
 		proc_selfname(name, sizeof(name));
-		if (strcmp(name, "backboardd") == 0) {
+		if (fIsBackboardd) {
 			IOLog("OP2 Digitizer: backboardd set notification port %p (refCon %llu)\n", (void *)port, refCon);
 			fOwner->getQueue()->setNotificationPort(port);
 			/* Start checking for SpringBoard UI presentation immediately (polls every 2s in case 0) */
 			fOwner->startTapSequence(2000);
 		} else {
-			IOLog("OP2 Digitizer: ignoring notification port from %s (preserving backboardd port)\n", name);
+			if (fPrivate != NULL) {
+				fPrivate->setNotificationPort(port);   /* its own empty queue: never backboardd's events */
+			}
+			IOLog("OP2 Digitizer: %s gets its own empty queue's notifications (backboardd's port kept)\n", name);
 		}
 		return kIOReturnSuccess;
 	}
@@ -937,14 +1045,16 @@ OP2DigitizerUserClient::registerNotificationPort(mach_port_t port, UInt32 type, 
 IOReturn
 OP2DigitizerUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
 {
-	if (type == 0 && fOwner && fOwner->getQueue()) {
-		IOMemoryDescriptor *md = fOwner->getQueue()->getMemoryDescriptor();
+	IOSharedDataQueue *q = fIsBackboardd ? (fOwner ? fOwner->getQueue() : NULL) : fPrivate;
+	if (type == 0 && fOwner && q) {
+		IOMemoryDescriptor *md = q->getMemoryDescriptor();
 		if (md) {
 			md->retain();
 			*memory = md;
 			char name[32] = {0};
 			proc_selfname(name, sizeof(name));
-			IOLog("OP2 Digitizer: %s mapped data queue memory (%llu bytes)\n", name, (uint64_t)md->getLength());
+			IOLog("OP2 Digitizer: %s mapped %s (%llu bytes)\n", name, fIsBackboardd ? "the event queue" :
+			    "its private empty queue", (uint64_t)md->getLength());
 			return kIOReturnSuccess;
 		}
 	}
@@ -1174,6 +1284,8 @@ OP2ButtonsUserClient::initWithTask(task_t owningTask, void *securityToken, UInt3
 	}
 	fTask = owningTask;
 	fOwner = NULL;
+	fPrivate = NULL;
+	fIsBackboardd = false;
 	return true;
 }
 
@@ -1189,7 +1301,12 @@ OP2ButtonsUserClient::start(IOService *provider)
 	}
 	char name[32] = {0};
 	proc_selfname(name, sizeof(name));
-	IOLog("OP2 Buttons: user client started for task %p (%s)\n", (void *)fTask, name);
+	fIsBackboardd = strcmp(name, "backboardd") == 0;
+	if (!fIsBackboardd) {
+		fPrivate = op2_hid_private_queue(4096);
+	}
+	IOLog("OP2 Buttons: user client started for task %p (%s)%s\n", (void *)fTask, name,
+	    fIsBackboardd ? ": the event queue" : fPrivate ? ": a private empty queue" : ": NO queue");
 	return true;
 }
 
@@ -1198,6 +1315,13 @@ OP2ButtonsUserClient::stop(IOService *provider)
 {
 	fOwner = NULL;
 	IOUserClient::stop(provider);
+}
+
+void
+OP2ButtonsUserClient::free(void)
+{
+	OSSafeReleaseNULL(fPrivate);
+	IOUserClient::free();
 }
 
 IOReturn
@@ -1216,12 +1340,15 @@ OP2ButtonsUserClient::registerNotificationPort(mach_port_t port, UInt32 type, io
 	if (fOwner && fOwner->getQueue()) {
 		char name[32] = {0};
 		proc_selfname(name, sizeof(name));
-		if (strcmp(name, "backboardd") == 0) {
+		if (fIsBackboardd) {
 			IOLog("OP2 Buttons: backboardd set notification port %p (refCon %llu)\n", (void *)port, refCon);
 			fOwner->setHasNotificationPort(true);
 			fOwner->getQueue()->setNotificationPort(port);
 		} else {
-			IOLog("OP2 Buttons: ignoring notification port from %s (preserving backboardd port)\n", name);
+			if (fPrivate != NULL) {
+				fPrivate->setNotificationPort(port);   /* its own empty queue: never backboardd's events */
+			}
+			IOLog("OP2 Buttons: %s gets its own empty queue's notifications (backboardd's port kept)\n", name);
 		}
 		return kIOReturnSuccess;
 	}
@@ -1237,10 +1364,11 @@ OP2ButtonsUserClient::registerNotificationPort(mach_port_t port, UInt32 type, UI
 IOReturn
 OP2ButtonsUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
 {
-	if (!fOwner || !fOwner->getQueue()) {
+	IOSharedDataQueue *q = fIsBackboardd ? (fOwner ? fOwner->getQueue() : NULL) : fPrivate;
+	if (!fOwner || !q) {
 		return kIOReturnNotReady;
 	}
-	IOMemoryDescriptor *md = fOwner->getQueue()->getMemoryDescriptor();
+	IOMemoryDescriptor *md = q->getMemoryDescriptor();
 	if (!md) {
 		return kIOReturnNoMemory;
 	}

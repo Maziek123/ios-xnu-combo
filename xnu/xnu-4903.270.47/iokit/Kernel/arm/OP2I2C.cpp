@@ -27,6 +27,7 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" void op2_digitizer_post(uint32_t touchDown, uint32_t x_fp16, uint32_t y_fp16, uint32_t z_raw);
 extern "C" void op2_home_button_post(uint32_t down);
 extern "C" bool op2_fb_is_power_off(void);
+extern "C" bool op2_fb_ios_asleep(void);   /* OP2Framebuffer: iOS asked for display sleep (op2fb_keepon keeps it lit) */
 extern "C" uint64_t op2_fb_get_last_kick(void);
 
 /* Physical bases (MSM8994) */
@@ -390,11 +391,36 @@ OP2I2C::pollLoop(void)
 	uint32_t lastX = 0, lastY = 0;
 	uint32_t polls = 0, posts = 0, moveLogs = 0;
 	uint32_t errCount = 0;
+	/*
+	 * Wake and unlock with one tap (boot-arg op2wakeunlock=0: off). While iOS has the display asleep (with
+	 * op2fb_keepon the panel still shows the last frame, so it looks frozen) any touch is a Home press: it wakes the
+	 * lock screen. iOS 12's lock screen wants a second Home press to open, and with touches not counted as activity
+	 * it falls asleep again within seconds, so once iOS reports the display on (within 3 s of the tap) the second
+	 * press is sent here, 0.6 s after the tap. Only after a tap-to-wake: Home presses on the strip stay single.
+	 */
+	uint32_t wakeUnlock = 1;
+	PE_parse_boot_argn("op2wakeunlock", &wakeUnlock, sizeof(wakeUnlock));
+	bool wokeByTap = false;            /* the current touch is a tap-to-wake */
+	uint32_t unlockState = 0;          /* 1: second press pending, 2: its release at the next poll */
+	uint32_t unlockPolls = 0;          /* polls since the tap-to-wake touch ended */
 
 	IOLog("OP2I2C: touch poll thread started (20ms)\n");
 	for (;;) {
 		IOSleep(20);
 		polls++;
+		if (unlockState == 2) {
+			op2_home_button_post(0);
+			unlockState = 0;
+		} else if (unlockState == 1 && ++unlockPolls >= 30) {   /* 0.6 s */
+			if (!op2_fb_ios_asleep()) {
+				op2_home_button_post(1);
+				IOLog("OP2I2C: tap-to-wake: display on, second Home press opens the lock screen\n");
+				unlockState = 2;
+			} else if (unlockPolls >= 150) {   /* 3 s and still asleep: the wake did not take; nothing more */
+				IOLog("OP2I2C: tap-to-wake: display still asleep after 3 s, no second press\n");
+				unlockState = 0;
+			}
+		}
 
 		/* Check Physical Chin Ceramic Home Button (GPIO 90, active HIGH) */
 		if (fTlmm != NULL) {
@@ -472,14 +498,21 @@ OP2I2C::pollLoop(void)
 			 * Home. Old code: any y>1820 was BOTH a tap and a Home press.
 			 */
 			if (down && !prevDown) {
-				bool is_idle = op2_fb_is_power_off();
-				if (is_idle) {
+				bool is_idle = op2_fb_is_power_off() || op2_fb_ios_asleep();
+				wokeByTap = false;
+				if (is_idle && unlockState == 0) {
 					homeTouch = true;
-					IOLog("OP2I2C: tap-to-wake: screen is off, waking with Home key\n");
+					wokeByTap = true;
+					IOLog("OP2I2C: tap-to-wake: screen is asleep, waking with Home key\n");
 				} else {
-					/* Virtual Home: bottom bezel edge AND center zone (x between 420 and 660) */
-					homeTouch = homeStrip && (py >= kHomeStripY) && (px >= 420 && px <= 660);
+					/* Virtual Home: bottom bezel edge AND the centre, x 330..750 of 1080 (was 420..660: presses near the
+					 * ends of the strip were missed) */
+					homeTouch = homeStrip && (py >= kHomeStripY) && (px >= 330 && px <= 750);
 				}
+			}
+			if (!down && homeTouch && wokeByTap && wakeUnlock) {
+				unlockState = 1;   /* the second press, once iOS reports the display on */
+				unlockPolls = 0;
 			}
 			if (homeTouch) {
 				if (down != prevDown) {

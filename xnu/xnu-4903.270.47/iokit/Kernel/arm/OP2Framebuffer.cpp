@@ -41,6 +41,7 @@
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <sys/proc.h>
 #include "apple_logo.h"
 
@@ -93,6 +94,13 @@ op2_gpu_renders(void)
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 static uint64_t op2_fb_last_kick = 0;
+static volatile bool op2_fb_ios_off = false;   /* iOS asked for display sleep and has not woken it (OP2I2C tap-to-wake) */
+static volatile uint64_t op2_fb_last_present_abs = 0;   /* mach_absolute_time of the last present (op2_respring) */
+static volatile uint32_t op2_fb_ui_frames = 0;
+static volatile int op2_fb_swap_pid = 0;          /* the render server submitting frames (backboardd) */
+static volatile uint32_t op2_fb_pid_frames = 0;    /* frames it submitted: a restarted backboardd starts at 0 */
+extern "C" int proc_selfpid(void);   /* presents since boot: "the UI is up" once it reaches OP2_UI_UP */
+#define OP2_UI_UP 150   /* boot: a few frames, then often 30-60 s without any while the lock screen loads (round 01:39) */
 static uint64_t op2_fb_kick_count = 0;
 static uint64_t op2_fb_present_count; /* moved up: vsyncFired timeline reads it */
 class AppleCLCD; /* fwd: full type below, before use */
@@ -102,6 +110,13 @@ static uint64_t op2_fb_last_direct_phys = 0; /* physical address of presented su
 static uint8_t op2_fb_last_rec[0x278];    /* last swap record, for deadline dump */
 static uint32_t op2_fb_last_nz = 0;       /* its sampled content */
 static uint64_t op2_fb_last_pc = 0;
+
+/* Minimum spacing between DSI kicks, in 19.2 MHz ticks (presentPending defers frames to it). Without the panel's TE:
+ * 15.6 ms, the time a command-mode transfer takes. With TE (op2_fb_te_setup) each transfer waits for the panel's next
+ * refresh (up to 16.7 ms) and then takes ~14 ms, so two refreshes, 33.4 ms: the next frame's copy into the buffer
+ * just shown never overtakes the panel still reading it. */
+static uint64_t op2_fb_kick_ticks = 300000ULL;
+static bool op2_fb_te_on = false;
 
 static void
 op2_fb_kick_panel(volatile uint32_t *ctl)
@@ -113,11 +128,12 @@ op2_fb_kick_panel(volatile uint32_t *ctl)
 	/* Spacing to ensure previous DSI transfer finished (60 Hz = ~16.6 ms = 320,000 ticks) */
 	if (op2_fb_last_kick != 0) {
 		uint64_t diff = now - op2_fb_last_kick;
-		if (diff < 280000ULL) {
-			uint64_t wait_ticks = 280000ULL - diff;
+		uint64_t spacing = op2_fb_kick_ticks - 20000ULL;   /* 14.6 ms; 32.3 ms with the panel's TE (op2_fb_te_setup) */
+		if (diff < spacing) {
+			uint64_t wait_ticks = spacing - diff;
 			uint32_t us = (uint32_t)((wait_ticks * 10) / 192);
-			if (us > 15000) {
-				us = 15000;
+			if (us > 34000) {
+				us = 34000;
 			}
 			if (us > 0) {
 				IODelay(us);
@@ -315,7 +331,15 @@ void
 AppleCLCD::drawProgressBar(uint32_t percent)
 {
 	if (fPixels == 0) return;
-	uint8_t *fb = (uint8_t *)fPixels;
+	/*
+	 * Into the back buffer, then flip and kick (flipAndKick), as iOS frames are: drawn into the buffer the panel was
+	 * reading, each step of the bar showed as a flash of stripes while the progress bar filled (user, 2026-11-29).
+	 * Both buffers hold the boot picture (the back one is a copy made when double buffering started); the bar is
+	 * redrawn whole every step, so the buffer one step behind is right again the next time it is drawn into.
+	 */
+	uint32_t backIdx = fFrontBuf ^ 1;
+	bool dbl = fDoubleBuffer && fActivePipe != NULL && fBufPixels[backIdx] != 0 && fBufPhys[backIdx] != 0;
+	uint8_t *fb = (uint8_t *)(dbl ? fBufPixels[backIdx] : fPixels);
 
 	int32_t bar_w = 440;
 	int32_t bar_h = 12;
@@ -356,7 +380,15 @@ AppleCLCD::drawProgressBar(uint32_t percent)
 		}
 	}
 	__asm__ volatile("dsb sy" ::: "memory");
-	op2_fb_kick_panel(fMdpCtl);
+	if (dbl) {
+		fFlipIdx = backIdx;
+		fFlipPixels = fBufPixels[backIdx];
+		fFlipPhys = fBufPhys[backIdx];
+		fFlipPending = true;
+		flipAndKick();
+	} else {
+		op2_fb_kick_panel(fMdpCtl);
+	}
 }
 
 extern "C" void
@@ -457,32 +489,175 @@ op2_apc0_set_vlevel(uint32_t v)
  * with the TURBO 1.145 V left on: leakage, not load. Off: voltage up and confirmed FIRST, then the clock; if the
  * PMIC does not confirm, the clock stays down.
  */
-extern "C" int op2_cpu_set_throttle(int on);
-extern "C" int
-op2_cpu_set_throttle(int on)
+/*
+ * The two clock levels, switched without measuring (op2_measure_cpu_mhz spins 10 ms with interrupts off). Slow: the LK
+ * path (PLL0 /2, 768 MHz) FIRST, then APC0 back to LK's voltage. Fast: voltage up and confirmed FIRST, then the clock;
+ * if the PMIC does not confirm, the clock stays down. Called with op2_cpu_lock held. 1: at the level asked for.
+ */
+static IOLock *op2_cpu_lock;
+static int op2_cpu_fast_now;          /* 1 once the boost ran: 1536 MHz at the TURBO voltage */
+static int op2_cpu_thermal;           /* op2_snapshot.c's thermal throttle is on */
+static int op2_cpu_gov_on;            /* the idle governor runs (boot-arg op2gov=0: off, the old always-fast) */
+
+static bool
+op2_cpu_apply(int fast)
 {
-	if (op2_boost_glb == NULL) {
-		return 0;   /* never boosted: already at 768 MHz and LK's voltage */
+	if (op2_boost_glb == NULL || fast == op2_cpu_fast_now) {
+		return op2_boost_glb != NULL || !fast;
 	}
-	if (on) {
+	if (!fast) {
 		op2_boost_glb[0x54 / 4] = op2_boost_mux_slow;
 		__asm__ volatile("dsb sy; isb" ::: "memory");
 		IODelay(10);
 		if (op2_vlevel_slow && !op2_apc0_set_vlevel(op2_vlevel_slow)) {
 			IOLog("OP2 THERM: APC0 did not confirm vlevel 0x%x\n", op2_vlevel_slow);
 		}
-	} else {
-		if (!op2_apc0_set_vlevel(op2_vlevel_fast)) {
-			IOLog("OP2 THERM: APC0 did not confirm TURBO vlevel 0x%x: staying at 768 MHz\n", op2_vlevel_fast);
-			return (int)op2_measure_cpu_mhz();
-		}
-		IODelay(300);   /* slew up, as the boost does */
-		op2_boost_glb[0x54 / 4] = op2_boost_mux_fast;
-		__asm__ volatile("dsb sy; isb" ::: "memory");
-		IODelay(10);
+		op2_cpu_fast_now = 0;
+		return true;
 	}
+	if (!op2_apc0_set_vlevel(op2_vlevel_fast)) {
+		IOLog("OP2 THERM: APC0 did not confirm TURBO vlevel 0x%x: staying at 768 MHz\n", op2_vlevel_fast);
+		return false;
+	}
+	IODelay(300);   /* slew up, as the boost does */
+	op2_boost_glb[0x54 / 4] = op2_boost_mux_fast;
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	IODelay(10);
+	op2_cpu_fast_now = 1;
+	return true;
+}
+
+/*
+ * Thermal throttle (op2_snapshot.c op2_thermal_thread): on = 768 MHz at LK's voltage, whatever the governor wants (round
+ * fable-45: the A53s still climbed at idle at 768 MHz with 1.145 V left on: leakage, not load). Off = back to what the
+ * governor wants (fast if it does not run).
+ */
+static int op2_gov_want_fast(uint64_t now);
+
+extern "C" int op2_cpu_set_throttle(int on);
+extern "C" int
+op2_cpu_set_throttle(int on)
+{
+	if (op2_boost_glb == NULL || op2_cpu_lock == NULL) {
+		op2_cpu_thermal = on;
+		return 0;   /* never boosted: already at 768 MHz and LK's voltage */
+	}
+	IOLockLock(op2_cpu_lock);
+	op2_cpu_thermal = on;
+	(void)op2_cpu_apply(on ? 0 : (op2_cpu_gov_on ? op2_gov_want_fast(mach_absolute_time()) : 1));
+	IOLockUnlock(op2_cpu_lock);
 	return (int)op2_measure_cpu_mhz();
 }
+
+/*
+ * Idle governor (boot-arg op2gov=0: off). The A53s ran at 1536 MHz and the TURBO 1.145 V all the time, idle included,
+ * so they sat at the 70 C throttle point and the UI got 768 MHz most of the time. Now: 768 MHz at LK's voltage once
+ * the UI has been idle (no touch, no Home press, no frame) for 2 s; 1536 MHz within one 50 ms tick of a touch or a
+ * frame. The thermal throttle always wins. One line a minute: "OP2 GOV:" (time at 1536 MHz, switches).
+ *
+ * Frozen-UI watchdog (boot-arg op2freeze=0: off), in the same tick, armed once the CURRENT render server has drawn
+ * OP2_UI_UP frames (op2_fb_pid_frames: a backboardd that crashed or was restarted starts again at 0, and its startup
+ * has long gaps; round 14:55 killed one in its startup after a crash): iOS believes the display is on, no frame has come
+ * for 20 s, and there were 6 or more touches since the last frame: backboardd is stuck, so it is restarted
+ * (bsd/kern/op2_shell_sync.c op2_respring; launchd brings it and SpringBoard back). Once a minute at most.
+ */
+static volatile uint64_t op2_ui_activity_abs;      /* last touch or Home press */
+static volatile uint32_t op2_ui_touches;           /* touch-downs and Home presses since boot */
+extern "C" int op2_respring(char *out, size_t n);
+extern "C" void op2_keep(const char *fmt, ...) __printflike(1, 2);
+
+extern "C" void op2_ui_activity(int press);
+extern "C" void
+op2_ui_activity(int press)   /* OP2Digitizer.cpp: every touch event (press = a finger or Home going down) */
+{
+	op2_ui_activity_abs = mach_absolute_time();
+	if (press) {
+		OSIncrementAtomic((volatile SInt32 *)&op2_ui_touches);
+	}
+}
+
+static int
+op2_gov_want_fast(uint64_t now)
+{
+	uint64_t idle;
+	nanoseconds_to_absolutetime(2 * NSEC_PER_SEC, &idle);
+	uint64_t last = op2_ui_activity_abs > op2_fb_last_present_abs ? op2_ui_activity_abs : op2_fb_last_present_abs;
+	/* fast until the UI is up (OP2_UI_UP frames: the boot's 3-5 minutes of daemons and the lock screen loading),
+	 * then only while the UI is in use */
+	return !op2_cpu_thermal && (op2_fb_ui_frames < OP2_UI_UP || now - last < idle);
+}
+
+static void __attribute__((noreturn))
+op2_gov_thread(__unused void *param, __unused wait_result_t wr)
+{
+	int freeze = 1;
+	PE_parse_boot_argn("op2freeze", &freeze, sizeof(freeze));
+	uint64_t tick, minute, s20, s60;
+	nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &tick);
+	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
+	nanoseconds_to_absolutetime(20 * NSEC_PER_SEC, &s20);
+	s60 = minute;
+	uint64_t winStart = mach_absolute_time(), fastTicks = 0, ticks = 0, lastFire = 0, seenPresent = 0;
+	uint32_t switches = 0, touchesAtPresent = op2_ui_touches;
+	IOLog("OP2 GOV: on: 768 MHz after 2 s without touches or frames, 1536 MHz at the next one; frozen-UI watchdog %s\n",
+	    freeze ? "on" : "off");
+	for (;;) {
+		IOSleep(50);
+		uint64_t now = mach_absolute_time();
+		IOLockLock(op2_cpu_lock);
+		int was = op2_cpu_fast_now;
+		(void)op2_cpu_apply(op2_gov_want_fast(now));
+		switches += (op2_cpu_fast_now != was);
+		fastTicks += op2_cpu_fast_now;
+		IOLockUnlock(op2_cpu_lock);
+		ticks++;
+		if (now - winStart >= minute) {
+			IOLog("OP2 GOV: last minute at 1536 MHz %llu%%, %u switches%s\n", fastTicks * 100 / (ticks ? ticks : 1),
+			    switches, op2_cpu_thermal ? " (thermal limit on now)" : "");
+			winStart = now;
+			fastTicks = ticks = 0;
+			switches = 0;
+		}
+		if (!freeze) {
+			continue;
+		}
+		uint64_t lp = op2_fb_last_present_abs;
+		if (lp != seenPresent) {   /* a frame: count touches from here */
+			seenPresent = lp;
+			touchesAtPresent = op2_ui_touches;
+		}
+		uint32_t since = op2_ui_touches - touchesAtPresent;
+		if (op2_fb_pid_frames >= OP2_UI_UP && !op2_fb_ios_off && now - lp > s20 && since >= 6 &&
+		    (lastFire == 0 || now - lastFire > s60)) {
+			char why[120];
+			lastFire = now;
+			(void)op2_respring(why, sizeof(why));
+			IOLog("OP2 FREEZE: no frame for 20 s with the display on and %u touches since: %s\n", since, why);
+			op2_keep("OP2 FREEZE: no frame for 20 s with the display on and %u touches since: %s", since, why);
+			touchesAtPresent = op2_ui_touches;
+		}
+	}
+}
+
+static void
+op2_gov_start(void)
+{
+	int on = 1;
+	PE_parse_boot_argn("op2gov", &on, sizeof(on));
+	if (!on || op2_cpu_lock == NULL) {
+		IOLog("OP2 GOV: off (op2gov=0): 1536 MHz unless too hot, as before\n");
+		return;
+	}
+	op2_cpu_gov_on = 1;
+	thread_t th;
+	if (kernel_thread_start(op2_gov_thread, NULL, &th) == KERN_SUCCESS) {
+		thread_deallocate(th);
+	} else {
+		op2_cpu_gov_on = 0;
+	}
+}
+
+static void op2_gov_start(void);
 
 extern "C" uint32_t op2_measure_cpu_mhz(void);
 static void
@@ -564,6 +739,8 @@ op2_cpu_boost(void)
 	 * the stock voltage LK itself runs 768 MHz at */
 	op2_vlevel_slow = (vlevel_lk >= 0xb4 && vlevel_lk < vlevel) ? vlevel_lk : 1000000 / 5000;
 	IOLog("OP2 BOOST: throttle returns to vlevel 0x%x (LK's)\n", op2_vlevel_slow);
+	op2_cpu_lock = IOLockAlloc();
+	op2_cpu_fast_now = 1;
 	extern int op2_temp_throttled;   /* op2_snapshot.c: already too hot when the boost ran -> back down at once */
 	if (op2_temp_throttled) {
 		IOLog("OP2 BOOST: thermal throttle active: back to 768 MHz\n");
@@ -574,6 +751,97 @@ op2_cpu_boost(void)
 	uint32_t mhz = op2_measure_cpu_mhz();
 	IOLog("OP2 BOOST: done: APC0 vlevel 0x%x (PMIC_STS %08x after %uus), MUX %08x -> %08x, cpu now ~%u MHz\n",
 	    vlevel, sts, waited, mux, glb[0x54 / 4], mhz);
+	op2_gov_start();
+}
+
+/*
+ * Tear check (boot-arg op2te=0: off). The JDI JD35695 is a command-mode panel: it refreshes the glass from its own
+ * memory at 60 Hz on its own clock, and a DSI transfer started at a random moment crosses its read position, so
+ * every new frame showed a tear: the old and new frame split by a band at a different height each time (user,
+ * 2026-11-29). LK left the ping-pong's tear check off (PP0 TEAR=0). The phone's device tree has it on:
+ * qcom,mdss-dsi-te-check-enable + te-using-te-pin, TE on GPIO 10 function 1 (pmx_mdss_te), and the panel's on
+ * commands send set_tear_on (DCS 0x35 00). Programmed as Linux mdss_mdp_cmd_tearcheck_cfg does: the vsync counter
+ * runs from the 19.2 MHz vsync clock at 165 clocks a line (1932 total lines x 60 Hz), is reset to 1920 by each TE
+ * pulse, and a transfer starts at line 1920 (the panel's blanking). Checked before it is kept: over 70 ms the line
+ * counter must restart 3 to 6 times (TE at ~60 Hz); otherwise the tear check is switched off again (a dead TE would
+ * stall every transfer) and everything stays as before.
+ */
+static void
+op2_fb_te_setup(volatile uint32_t *pp, volatile uint32_t *mmcc)
+{
+	int on = 1;
+	PE_parse_boot_argn("op2te", &on, sizeof(on));
+	if (!on || pp == NULL) {
+		IOLog("OP2 FB TE: off (%s)\n", pp == NULL ? "ping-pong not mapped" : "op2te=0");
+		return;
+	}
+	volatile uint32_t *tlmm = (volatile uint32_t *)ml_io_map(0xfd510000, 0x4000);
+	if (tlmm == NULL) {
+		IOLog("OP2 FB TE: off (TLMM not mapped)\n");
+		return;
+	}
+	uint32_t cfg10 = tlmm[(0x1000 + 10 * 0x10) / 4];
+	uint32_t want10 = (cfg10 & ~0x3ffu) | (1u << 2) | 0x1u;   /* function 1 (mdp_vsync), 2 mA, pull-down, input */
+	tlmm[(0x1000 + 10 * 0x10) / 4] = want10;
+	uint32_t vclk = 0;
+	if (mmcc != NULL) {
+		vclk = mmcc[0x2328 / 4];   /* MMSS_MDSS_VSYNC_CBCR */
+		if (vclk & 0x80000000u) {
+			mmcc[0x2328 / 4] = vclk | 1u;
+			IODelay(50);
+		}
+	}
+	const uint32_t yres = 1920, vtotal = 1920 + 7 + 3 + 2, vclks_line = 19200000u / (vtotal * 60u);
+	__asm__ volatile("dsb sy" ::: "memory");
+	pp[0x04 / 4] = (1u << 19) | (1u << 20) | vclks_line;   /* SYNC_CONFIG_VSYNC: counter on, vsync in from the TE pin */
+	pp[0x08 / 4] = 0xfff0;                                 /* SYNC_CONFIG_HEIGHT */
+	pp[0x10 / 4] = yres;                                   /* VSYNC_INIT_VAL */
+	pp[0x20 / 4] = yres + 1;                               /* RD_PTR_IRQ */
+	pp[0x1c / 4] = yres;                                   /* START_POS */
+	pp[0x18 / 4] = (4u << 16) | 4u;                        /* SYNC_THRESH: continue 4, start 4 */
+	pp[0x0c / 4] = yres + 4 + 1;                           /* SYNC_WRCOUNT */
+	__asm__ volatile("dsb sy" ::: "memory");
+	pp[0x00 / 4] = 1;                                      /* TEAR_CHECK_EN */
+	__asm__ volatile("dsb sy" ::: "memory");
+	/* The TE pin itself: edges seen in 50 ms of 20 us samples (a pulse each ~16.7 ms) */
+	uint32_t edges = 0, highs = 0, pin = tlmm[(0x1004 + 10 * 0x10) / 4] & 1;
+	for (int i = 0; i < 2500; i++) {
+		IODelay(20);
+		uint32_t v = tlmm[(0x1004 + 10 * 0x10) / 4] & 1;
+		highs += v;
+		edges += (v != pin);
+		pin = v;
+	}
+	/* The line counter: Linux reads the panel's line from INT_COUNT_VAL (+0x14); +0x2c read 0 throughout (round 12:58) */
+	uint32_t prev14 = pp[0x14 / 4] & 0xffff, prev2c = pp[0x2c / 4] & 0xffff, r14 = 0, r2c = 0, lo = 0xffff, hi = 0;
+	uint32_t moved14 = 0;
+	for (int i = 0; i < 70; i++) {
+		IODelay(1000);
+		uint32_t v = pp[0x14 / 4] & 0xffff, w = pp[0x2c / 4] & 0xffff;
+		r14 += (v < prev14);
+		r2c += (w < prev2c);
+		moved14 += (v != prev14);
+		lo = v < lo ? v : lo;
+		hi = v > hi ? v : hi;
+		prev14 = v;
+		prev2c = w;
+	}
+	IOLog("OP2 FB TE: read back EN %x VSYNC %08x HEIGHT %x WRCOUNT %x INIT %x THRESH %08x START %x RDPTR %x; TE pin: "
+	    "%u edges, high %u of 2500 samples in 50 ms; INT_COUNT restarted %u (moved %u) lines %u..%u, LINE_COUNT restarted %u\n",
+	    pp[0x00 / 4], pp[0x04 / 4], pp[0x08 / 4], pp[0x0c / 4], pp[0x10 / 4], pp[0x18 / 4], pp[0x1c / 4], pp[0x20 / 4],
+	    edges, highs, r14, moved14, lo, hi, r2c);
+	uint32_t restarts = r14 > r2c ? r14 : r2c;
+	bool ok = restarts >= 3 && restarts <= 6;
+	IOLog("OP2 FB TE: GPIO10 cfg 0x%x -> 0x%x, vsync clk 0x%08x -> 0x%08x, %u clocks a line: %s\n", cfg10,
+	    tlmm[(0x1000 + 10 * 0x10) / 4], vclk, mmcc ? mmcc[0x2328 / 4] : 0, vclks_line,
+	    ok ? "TE at ~60 Hz, tear check ON, kicks 33.4 ms apart" : "no usable TE, tear check OFF again (as before)");
+	if (!ok) {
+		pp[0x00 / 4] = 0;
+		__asm__ volatile("dsb sy" ::: "memory");
+		return;
+	}
+	op2_fb_te_on = true;
+	op2_fb_kick_ticks = 641280ULL;   /* 33.4 ms */
 }
 
 bool
@@ -679,6 +947,7 @@ AppleCLCD::start(IOService *provider)
 		IOLog("OP2 FB: DSI0 CTRL=0x%08x STAT=0x%08x MDP_CTRL=0x%08x TRIG=0x%08x MUX=0x%08x\n",
 		    fDsi0[0x00 / 4], fDsi0[0x04 / 4], fDsi0[0x3c / 4], fDsi0[0x80 / 4], fDsi0[0x84 / 4]);
 	}
+	op2_fb_te_setup(fMdpPP, mmcc);
 
 	fActivePipe = NULL;
 	fPipeFlushBit = 0;
@@ -991,12 +1260,65 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	}
 }
 
+/*
+ * No display sleep (boot-arg op2nosleep=0: off). iOS's lock screen has its own timer that puts the display to sleep
+ * a few seconds after the last input, whatever Auto-Lock says ("Never" only counts once unlocked). With op2fb_keepon
+ * the panel stays lit but iOS stops drawing: a frozen lock screen until something wakes it (user, 2026-11-29: "the
+ * screen doesn't respond when it loads to lock screen"). So a sleep request is answered with a wake: 0.3 s later,
+ * if iOS still has the display asleep, one Home press -- on a dark screen that only wakes it, back to the lock
+ * screen, nothing else. At most once every 3 s. After unlocking, Auto-Lock "Never" means no requests at all.
+ */
+extern "C" void op2_home_button_post(uint32_t down);   /* OP2Digitizer.cpp */
+static thread_call_t op2_fb_nosleep_call;
+static uint64_t op2_fb_nosleep_last;
+static uint32_t op2_fb_nosleep_count;
+
+static void
+op2_fb_nosleep_run(__unused thread_call_param_t a, __unused thread_call_param_t b)
+{
+	if (!op2_fb_ios_off) {
+		return;   /* iOS woke by itself (a touch, a Home press) */
+	}
+	op2_home_button_post(1);
+	IOSleep(80);
+	op2_home_button_post(0);
+	if (++op2_fb_nosleep_count <= 20 || (op2_fb_nosleep_count % 50) == 0) {
+		IOLog("OP2 FB: display sleep answered with a wake (Home press #%u)\n", op2_fb_nosleep_count);
+	}
+}
+
+static void
+op2_fb_nosleep_arm(void)
+{
+	static int sOn = -1;
+	if (sOn < 0) {
+		sOn = 1;
+		PE_parse_boot_argn("op2nosleep", &sOn, sizeof(sOn));
+		if (sOn) {
+			op2_fb_nosleep_call = thread_call_allocate(op2_fb_nosleep_run, NULL);
+		}
+	}
+	if (!sOn || op2_fb_nosleep_call == NULL) {
+		return;
+	}
+	uint64_t now = mach_absolute_time(), s3, deadline;
+	nanoseconds_to_absolutetime(3 * NSEC_PER_SEC, &s3);
+	if (op2_fb_nosleep_last != 0 && now - op2_fb_nosleep_last < s3) {
+		return;
+	}
+	op2_fb_nosleep_last = now;
+	clock_interval_to_deadline(300, kMillisecondScale, &deadline);
+	thread_call_enter_delayed(op2_fb_nosleep_call, deadline);
+}
+
 /* Minimum spacing between DSI kicks: a command-mode transfer must finish
  * before the next START, or the START is lost and the panel keeps a stale
- * frame. 15.6 ms at 19.2 MHz. Frames are deferred, never dropped. */
-#define OP2_FB_MIN_KICK_TICKS 300000ULL
+ * frame. 15.6 ms at 19.2 MHz, 33.4 ms with TE (op2_fb_kick_ticks). Frames are
+ * deferred, never dropped. */
+#define OP2_FB_MIN_KICK_TICKS op2_fb_kick_ticks
 
 static uint64_t op2_fb_perf_n, op2_fb_perf_sum_us, op2_fb_perf_max_us;
+static uint64_t op2_fb_civac_us_sum;   /* the cache clean of the source surface, summed like op2_fb_perf_sum_us */
 static uint64_t op2_fb_perf_deferred, op2_fb_perf_early, op2_fb_swapwait_timeouts, op2_fb_swapwait_waits;
 static bool op2_fb_hwscale_active = false;  /* VIG scaler currently programmed (must be cleared for copy path) */
 static uint64_t op2_fb_hwscale_count = 0;
@@ -1085,18 +1407,40 @@ AppleCLCD::presentPending(void)
 	IOLockWakeup(fLock, &fCompletedSwapID, false);
 	IOLockUnlock(fLock);
 
+	op2_fb_last_present_abs = mach_absolute_time();
+	op2_fb_ui_frames++;
 	op2_fb_perf_n++;
 	op2_fb_perf_sum_us += us;
 	if (us > op2_fb_perf_max_us) {
 		op2_fb_perf_max_us = us;
 	}
-	if ((op2_fb_perf_n % 600) == 0) {
-		IOLog("OP2 FB PERF: presents=%llu avg=%lluus max=%lluus deferred=%llu early=%llu swapwait waits=%llu timeouts=%llu dbl=%d\n",
-		    op2_fb_perf_n, op2_fb_perf_sum_us / 600, op2_fb_perf_max_us,
+	/* every 120 presents: the copy cost per frame, and the frame rate over those 120 (only while drawing: a gap
+	 * of more than 2 s, an idle screen, starts the window again so it does not count) */
+	static uint64_t sWinStart, sWinPrev;
+	static uint32_t sWinN;
+	uint64_t nowp = op2_fb_last_present_abs, gap2;
+	nanoseconds_to_absolutetime(2 * NSEC_PER_SEC, &gap2);
+	if (sWinStart == 0 || nowp - sWinPrev > gap2) {
+		sWinStart = nowp;
+		sWinN = 0;
+	}
+	sWinPrev = nowp;
+	sWinN++;
+	if ((op2_fb_perf_n % 120) == 0) {
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(nowp - sWinStart, &ns);
+		uint64_t fps10 = (sWinN > 1 && ns > 0) ? (uint64_t)(sWinN - 1) * 10000000000ULL / ns : 0;
+		IOLog("OP2 FB PERF: presents=%llu avg=%lluus (clean %lluus) max=%lluus fps=%llu.%llu (%u frames in %llu ms of drawing) "
+		    "deferred=%llu early=%llu swapwait waits=%llu timeouts=%llu dbl=%d\n",
+		    op2_fb_perf_n, op2_fb_perf_sum_us / 120, op2_fb_civac_us_sum / 120, op2_fb_perf_max_us, fps10 / 10, fps10 % 10,
+		    sWinN, ns / 1000000ULL,
 		    op2_fb_perf_deferred, op2_fb_perf_early, op2_fb_swapwait_waits, op2_fb_swapwait_timeouts,
 		    (int)fDoubleBuffer);
 		op2_fb_perf_sum_us = 0;
+		op2_fb_civac_us_sum = 0;
 		op2_fb_perf_max_us = 0;
+		sWinStart = nowp;
+		sWinN = 1;
 	}
 }
 
@@ -1659,12 +2003,14 @@ AppleCLCD::present(const uint8_t *rec)
 
 		uintptr_t src = s->kernelAddress();
 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+		uint64_t tc0 = mach_absolute_time();
 		if (src != 0 && op2_gpu_renders() && s->memory != NULL && s->offset < s->memory->getLength()) {
 			uint64_t len = (uint64_t)s->bytesPerRow * s->height;
 			if (s->offset + len > s->memory->getLength())
 				len = s->memory->getLength() - s->offset;
 			op2_civac((vm_offset_t)(src + s->offset), (vm_size_t)len);
 		}
+		op2_fb_civac_us_sum += ((mach_absolute_time() - tc0) * 10) / 192;   /* FB PERF "clean=" */
 		if (src != 0 && bpe == 4 && dstPixels != 0) {
 			if (s->width == 1242 && s->height == 2208) {
 				static uint32_t sy_map[1920];
@@ -1893,6 +2239,32 @@ op2_fb_get_last_kick(void)
 	return op2_fb_last_kick;
 }
 
+/* when the render server last presented a frame (0: never); OP2Digitizer's Home-press recovery */
+extern "C" uint64_t op2_fb_get_last_present(void);
+
+uint64_t
+op2_fb_get_last_present(void)
+{
+	return op2_fb_last_present_abs;
+}
+
+/* iOS has the display asleep (its own view: with op2fb_keepon the panel still shows the last frame) */
+extern "C" uint32_t op2_fb_get_present_count(void);
+
+uint32_t
+op2_fb_get_present_count(void)   /* frames of the current render server (a restarted one starts at 0) */
+{
+	return op2_fb_pid_frames;
+}
+
+extern "C" bool op2_fb_ios_asleep(void);
+
+bool
+op2_fb_ios_asleep(void)
+{
+	return op2_fb_ios_off;
+}
+
 /*
  * Deadline-dump display verdict: proves lit-UI vs black pixels from the log
  * alone (no eyes needed). Samples panel memory directly; lock-free MMIO read.
@@ -2067,6 +2439,14 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		}
 		uint32_t cplen = args->structureInputSize < sizeof(rec) ? (uint32_t)args->structureInputSize : (uint32_t)sizeof(rec);
 		memcpy(rec, args->structureInput, cplen);
+		{
+			int pid = proc_selfpid();
+			if (pid != op2_fb_swap_pid) {   /* a new render server (after a crash or a restart) */
+				op2_fb_swap_pid = pid;
+				op2_fb_pid_frames = 0;
+			}
+			op2_fb_pid_frames++;
+		}
 		fFB->swap(rec);
 		break;
 	}
@@ -2092,8 +2472,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 				sKeepOn = 1;
 				PE_parse_boot_argn("op2fb_keepon", &sKeepOn, sizeof(sKeepOn));
 			}
+			op2_fb_ios_off = off;   /* what iOS believes, even while op2fb_keepon keeps the panel lit */
 			if (sKeepOn != 0 && off) {
 				IOLog("OP2 FB: userland display sleep requested (op2fb_keepon active, panel stays on)\n");
+				op2_fb_nosleep_arm();
 				break;
 			}
 			IOLockLock(fFB->fLock);

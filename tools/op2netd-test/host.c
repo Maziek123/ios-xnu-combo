@@ -42,4 +42,11 @@ int sysctlbyname(const char *name, void *old, size_t *oldlen, void *nw, size_t n
 	}
 	return rdfile(path, old, oldlen);
 }
+/* alerts: one line "title | message | timeout" per alert in k/notes (the message's line breaks as " / "); while the
+ * file k/sb_down exists SpringBoard is "not up yet" and nothing is taken */
+static int note_show(const char *title, const char *msg, double timeout) {
+	if (access(OP2NETD_TEST_DIR "/k/sb_down", F_OK) == 0) return 0;
+	FILE *f = fopen(OP2NETD_TEST_DIR "/k/notes", "a"); if (!f) return 1;
+	fprintf(f, "%s | ", title); for (const char *p = msg; *p; p++) { if (*p == '\n') fputs(" / ", f); else fputc(*p, f); }
+	fprintf(f, " | %g\n", timeout); fclose(f); return 1; }
 int main(void) { run(); return 0; }

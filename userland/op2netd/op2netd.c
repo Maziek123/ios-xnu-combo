@@ -13,6 +13,8 @@
  *    network's name in /var/root/Library/op2netd/networks (root only, 0600). While not connected it joins the
  *    strongest saved network it hears, at most once a minute per network; "Disconnect" stops that until a network
  *    is picked again.
+ *  - Alerts for the important changes (SpringBoard shows them; the page's "Turn alerts off" stops them): connected,
+ *    connection lost (not after a Disconnect, Forget or Off from the page), could not join (once per network).
  *
  * How it runs without a launchd job of its own: tools/build-xnu.sh builds it into the kernel; at boot the kernel
  * writes it to /usr/sbin/op2netd (bsd/kern/op2_shell_sync.c), and when launchd starts /usr/sbin/wifid (Apple's Wi-Fi
@@ -26,6 +28,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -386,7 +389,7 @@ track_state(const char *state)
 static int
 wl_ifinfo(char *mac, size_t macn, unsigned long long *rx, unsigned long long *tx)   /* wl0's MAC and byte counts */
 {
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(OP2NETD_TEST_DIR)
 	struct ifaddrs *list, *a;
 	int found = 0;
 	if (getifaddrs(&list) != 0) {
@@ -446,6 +449,187 @@ autojoin(void)
 			return;
 		}
 	}
+}
+
+/* ---- alerts: the important changes, shown by SpringBoard ----
+ *
+ * Connected (closes by itself after 6 s); connection lost (not when a page action of the last 15 s caused it: Join,
+ * Disconnect, Forget, Off; closes after 30 s); could not join (once per network until it connects or is joined from
+ * the page again; stays until OK). One at a time: a new alert replaces the one showing. They go through
+ * CFUserNotification, the alert service SpringBoard offers daemons (nothing is loaded into SpringBoard). A thread of
+ * their own posts them, so a slow or stuck SpringBoard never holds up the network; while SpringBoard is not up yet
+ * (the first minutes of a boot) the latest alert is tried again every 5 s, for up to 5 minutes. The page's switch
+ * keeps them off: the file ALERTS_OFF_FILE. */
+
+#define ALERTS_OFF_FILE SAVED_DIR "/alerts-off"
+
+static pthread_mutex_t al_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t al_cv = PTHREAD_COND_INITIALIZER;
+static char al_title[80], al_msg[300];
+static double al_timeout;
+static unsigned al_seq;      /* alerts asked for */
+static int al_started;       /* the alert thread runs */
+static time_t user_act;      /* the last page action that changes the connection */
+static char al_prev[200];    /* net.op2wlan_state as last seen */
+static char al_failed[70];   /* the network whose "could not join" was shown */
+
+#ifdef OP2NETD_TEST_DIR
+static int note_show(const char *title, const char *msg, double timeout);   /* tools/op2netd-test/host.c */
+#else
+/* CoreFoundation's CFUserNotification (its header is in the macOS SDK only; the functions are in iOS's CoreFoundation) */
+typedef struct __CFUserNotification *CFUserNotificationRef;
+extern CFUserNotificationRef CFUserNotificationCreate(CFAllocatorRef, CFTimeInterval, CFOptionFlags, SInt32 *,
+    CFDictionaryRef);
+extern SInt32 CFUserNotificationCancel(CFUserNotificationRef);
+extern const CFStringRef kCFUserNotificationAlertHeaderKey;
+extern const CFStringRef kCFUserNotificationAlertMessageKey;
+extern const CFStringRef kCFUserNotificationDefaultButtonTitleKey;
+#define OP2_NOTE_ALERT_LEVEL 1u   /* kCFUserNotificationNoteAlertLevel */
+
+static CFStringRef
+al_str(const char *s)   /* UTF-8, or Latin-1 for a name that is not UTF-8 */
+{
+	CFStringRef r = CFStringCreateWithBytes(NULL, (const UInt8 *)s, (CFIndex)strlen(s), kCFStringEncodingUTF8, false);
+	return r != NULL ? r : CFStringCreateWithBytes(NULL, (const UInt8 *)s, (CFIndex)strlen(s), kCFStringEncodingISOLatin1,
+	    false);
+}
+
+static int
+note_show(const char *title, const char *msg, double timeout)   /* 1: done (shown, or cannot be); 0: try again later */
+{
+	static CFUserNotificationRef showing;
+	CFStringRef t = al_str(title), m = al_str(msg);
+	if (t == NULL || m == NULL) {
+		if (t != NULL) {
+			CFRelease(t);
+		}
+		if (m != NULL) {
+			CFRelease(m);
+		}
+		return 1;
+	}
+	const void *k[3] = { kCFUserNotificationAlertHeaderKey, kCFUserNotificationAlertMessageKey,
+		kCFUserNotificationDefaultButtonTitleKey };
+	const void *v[3] = { t, m, CFSTR("OK") };
+	CFDictionaryRef d = CFDictionaryCreate(NULL, k, v, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFRelease(t);
+	CFRelease(m);
+	if (d == NULL) {
+		return 1;
+	}
+	if (showing != NULL) {   /* the new one replaces it */
+		CFUserNotificationCancel(showing);
+		CFRelease(showing);
+		showing = NULL;
+	}
+	SInt32 err = 0;
+	showing = CFUserNotificationCreate(NULL, timeout, OP2_NOTE_ALERT_LEVEL, &err, d);
+	CFRelease(d);
+	return showing != NULL;
+}
+#endif
+
+static void *
+al_thread(void *arg)
+{
+	(void)arg;
+	unsigned done = 0;
+	pthread_mutex_lock(&al_mu);
+	for (;;) {
+		while (al_seq == done) {
+			pthread_cond_wait(&al_cv, &al_mu);
+		}
+		unsigned seq = al_seq;
+		char t[sizeof(al_title)], m[sizeof(al_msg)];
+		double to = al_timeout;
+		memcpy(t, al_title, sizeof(t));
+		memcpy(m, al_msg, sizeof(m));
+		pthread_mutex_unlock(&al_mu);
+		time_t first = time(NULL);
+		int shown, newer = 0;
+		while (!(shown = note_show(t, m, to)) && time(NULL) - first < 300) {
+			sleep(5);
+			pthread_mutex_lock(&al_mu);
+			newer = al_seq != seq;
+			pthread_mutex_unlock(&al_mu);
+			if (newer) {
+				break;   /* the newer alert instead */
+			}
+		}
+		if (shown) {
+			say("op2netd: alert shown\n");
+		} else if (!newer) {
+			say("op2netd: alert not shown: SpringBoard did not take it in 5 minutes\n");
+		}
+		pthread_mutex_lock(&al_mu);
+		done = seq;
+	}
+	return NULL;
+}
+
+static void
+alert(const char *title, const char *msg, double timeout)
+{
+	if (access(ALERTS_OFF_FILE, F_OK) == 0) {
+		return;
+	}
+	pthread_mutex_lock(&al_mu);
+	if (!al_started) {
+		pthread_t th;
+		if (pthread_create(&th, NULL, al_thread, NULL) == 0) {
+			pthread_detach(th);
+			al_started = 1;
+		}
+	}
+	snprintf(al_title, sizeof(al_title), "%s", title);
+	snprintf(al_msg, sizeof(al_msg), "%s", msg);
+	al_timeout = timeout;
+	al_seq++;
+	pthread_cond_signal(&al_cv);
+	pthread_mutex_unlock(&al_mu);
+}
+
+static void
+name_text(const char *hex, char *out, size_t n)   /* a network's name for an alert; control characters as "?" */
+{
+	unsigned char b[32];
+	int l = unhex(hex, b, sizeof(b));
+	if (l <= 0) {
+		snprintf(out, n, "a hidden network");
+		return;
+	}
+	size_t j = 0;
+	for (int i = 0; i < l && j + 1 < n; i++) {
+		out[j++] = (b[i] < 0x20 || b[i] == 0x7f) ? '?' : (char)b[i];
+	}
+	out[j] = '\0';
+}
+
+static void
+note_state(const char *state)   /* from the 3-second loop: an alert when the connection changed in a way that matters */
+{
+	char verb[20] = "", name[70] = "", rest[160] = "", pverb[20] = "", pname[70] = "", nm[100], msg[300];
+	sscanf(state, "%19s %69s %159[^\n]", verb, name, rest);
+	sscanf(al_prev, "%19s %69s", pverb, pname);
+	int now_c = strcmp(verb, "connected") == 0, was_c = strcmp(pverb, "connected") == 0;
+	int mine = user_act != 0 && time(NULL) - user_act < 15;
+	if (now_c && (!was_c || strcmp(name, pname) != 0)) {
+		name_text(name, nm, sizeof(nm));
+		snprintf(msg, sizeof(msg), "%s\n%s", nm, rest);   /* rest: the address, a.b.c.d/prefix */
+		alert("Wi-Fi connected", msg, 6);
+		al_failed[0] = '\0';
+	} else if (was_c && !now_c && !mine && strcmp(verb, "off") != 0) {
+		name_text(pname, nm, sizeof(nm));
+		snprintf(msg, sizeof(msg), "Lost the connection to %s.%s", nm, manual_off ? "" :
+		    " A saved network is joined again when it is heard.");
+		alert("Wi-Fi connection lost", msg, 30);
+	} else if (strcmp(verb, "failed") == 0 && strcmp(state, al_prev) != 0 && strcmp(name, al_failed) != 0) {
+		name_text(name, nm, sizeof(nm));
+		snprintf(msg, sizeof(msg), "%s\n%.150s", nm, rest);
+		alert("Could not join Wi-Fi", msg, 0);
+		snprintf(al_failed, sizeof(al_failed), "%s", name);
+	}
+	snprintf(al_prev, sizeof(al_prev), "%s", state);
 }
 
 /* ---- the page ---- */
@@ -779,6 +963,13 @@ page_main(struct out *o)
 	if (away > 0) {
 		puts_(o, "</div>");
 	}
+	puts_(o, access(ALERTS_OFF_FILE, F_OK) == 0 ?
+	    "<h2>Alerts</h2><div class=\"box\"><div class=\"row\"><span class=\"meta\" style=\"margin:0;white-space:normal\">"
+	    "Off: no alert when Wi-Fi connects, loses its connection or cannot join</span></div><form method=\"post\" "
+	    "action=\"/alerts\"><button>Turn alerts on</button></form></div>" :
+	    "<h2>Alerts</h2><div class=\"box\"><div class=\"row\"><span class=\"meta\" style=\"margin:0;white-space:normal\">"
+	    "On: an alert when Wi-Fi connects, loses its connection or cannot join</span></div><form method=\"post\" "
+	    "action=\"/alerts\"><button>Turn alerts off</button></form></div>");
 	puts_(o, "<h2>&nbsp;</h2><div class=\"box\"><form method=\"post\" action=\"/off\"><button class=\"danger\">Turn Wi-Fi "
 	    "off until restart</button></form></div><h2>In Safari, Share &rarr; Add to Home Screen gives this page an "
 	    "icon</h2>");
@@ -1216,8 +1407,25 @@ serve(int fd)
 		}
 		page_net(&o, hx, &draft);   /* refused: the form again, as sent, with the reason */
 	} else if (strcmp(method, "POST") == 0) {
+		if (strcmp(path, "/join") == 0 || strcmp(path, "/leave") == 0 || strcmp(path, "/forget") == 0 ||
+		    strcmp(path, "/off") == 0) {
+			user_act = time(NULL);   /* no "connection lost" alert for what was asked for here */
+		}
 		if (strcmp(path, "/join") == 0) {
+			al_failed[0] = '\0';   /* picked again: its failure is shown again */
 			do_join(body);
+		} else if (strcmp(path, "/alerts") == 0) {
+			if (unlink(ALERTS_OFF_FILE) != 0) {
+				char parent[sizeof(SAVED_DIR)];
+				snprintf(parent, sizeof(parent), "%s", SAVED_DIR);
+				*strrchr(parent, '/') = '\0';
+				mkdir(parent, 0755);
+				mkdir(SAVED_DIR, 0700);
+				int af = open(ALERTS_OFF_FILE, O_WRONLY | O_CREAT, 0600);
+				if (af >= 0) {
+					close(af);
+				}
+			}
 		} else if (strcmp(path, "/leave") == 0) {
 			manual_off = 1;
 			kcmd("leave");
@@ -1293,6 +1501,7 @@ run(void)
 			char state[200], ld[16];
 			kread("net.op2wlan_state", state, sizeof(state));
 			track_state(state);
+			note_state(state);
 			const struct saved *cs = conn_name[0] != '\0' ? saved_find(conn_name) : NULL;
 			lease_dns(ld);
 			dns_effective(cs, ld, ps.dns_list, sizeof(ps.dns_list));

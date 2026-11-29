@@ -30,7 +30,7 @@ with a placement hint when Xcode is missing.
 | `userland/` | yes | `op2shell` (launcher), `op2gpu`, `OP2Metal`, `op2mtl`, `op2bench`, `games/2048` sources |
 | `docs/` | yes | plans, status, this guide |
 | `kernel-backup/` | yes | before/after copies of kernel files changed per round (`<round>/pre/` = before) |
-| `xnu/xnu-4903.270.47` | own repo ([Veerhooda/xnu](https://github.com/Veerhooda/xnu)) | the kernel; gitignored here |
+| `xnu/xnu-4903.270.47` | yes (whole tree, every file of ours included) | the kernel; first taken from [Veerhooda/xnu](https://github.com/Veerhooda/xnu). Generated headers (`op2_wifi_fw.h`, `op2_wifi_net.h`, `op2_*_blob.h`) and `BUILD/` stay out of git |
 | `out/` | **no** | build products, extracted sources, Apple images, round logs stay in `logs/` |
 | `reference/` | **no** | peer trees (hakios, ios-sweet, kernel-oneplus) used as references only |
 | `logs/` | **no** | per-round kernel logs, usb-console captures, test transcripts |
@@ -51,8 +51,8 @@ handled inside `tools/build-toybox.sh`.
 
 ## 4. Build order (fresh checkout → the image we run today)
 
-0. Kernel source: `git clone https://github.com/Veerhooda/xnu xnu/xnu-4903.270.47` (branch `main`; `msm8994`
-   is the same commit). It is gitignored here because it is its own repository.
+0. Kernel source: nothing to do. The whole kernel tree is in this repository (`xnu/xnu-4903.270.47`, about 4,200
+   files), so one clone of this repo is enough. (It was first taken from Veerhooda/xnu; do not clone that over it.)
 1. Kernel + boot image: `bash tools/build-daily.sh` → `out/xnu-boot.img` (refuses if the
    cmdline would exceed 250 bytes).
 2. Shell tools (each stages into `out/shell/build/`, stripped + ad-hoc signed):

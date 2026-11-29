@@ -5,16 +5,24 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 T=$(mktemp -d)
 trap 'kill $PID 2>/dev/null || true; rm -rf "$T"' EXIT
-gcc -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE -DOP2NETD_TEST_DIR="\"$T\"" -I"$HERE/stub" -o "$T/netd" \
-	"$HERE/host.c" -lcrypto
+if [ "$(uname)" = Darwin ]; then   # macOS: Apple clang, MacPorts OpenSSL (sudo port install openssl)
+	CC="${CC:-/usr/bin/clang}"; SSL="-I/opt/local/include -L/opt/local/lib"
+	perm() { stat -f %Lp "$1"; }; sedi() { sed -i '' "$@"; }
+else
+	CC="${CC:-gcc}"; SSL=""
+	perm() { stat -c %a "$1"; }; sedi() { sed -i "$@"; }
+fi
+$CC -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE -DOP2NETD_TEST_DIR="\"$T\"" -I"$HERE/stub" -o "$T/netd" \
+	"$HERE/host.c" $SSL -lcrypto -lpthread
 mkdir -p "$T/k"
 printf 'idle' > "$T/k/net.op2wlan_state"
-printf '82:98:3e:cf:7c:84 6 -47 WPA2 6950686f6e65\n02:ca:fe:00:00:01 11 -72 open 43616665\n10:27:f5:36:80:f8 1 -35 WPA2 3c623e3c2f623e\n10:27:f5:36:80:f9 1 -40 WPA2 -\n' \
+printf '82:98:3e:cf:7c:84 6 -47 WPA2 6950686f6e65\n02:ca:fe:00:00:01 11 -72 open 43616665\n02:00:5e:00:10:f8 1 -35 WPA2 3c623e3c2f623e\n02:00:5e:00:10:f9 1 -40 WPA2 -\n' \
 	> "$T/k/net.op2wlan_scan"
 "$T/netd" > /dev/null 2>&1 &
 PID=$!
 C=http://127.0.0.1:8080
 for _ in 1 2 3 4 5 6 7 8 9 10; do curl -s -o /dev/null $C/ && break; sleep 0.3; done
+lines() { wc -l < "$1" | tr -d " "; }   # (macOS pads the count with spaces)
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
 page=$(curl -s $C/)
@@ -25,9 +33,9 @@ check "password page" '[[ "$(curl -s "$C/join?n=6950686f6e65")" == *"<h1>iPhone<
 code=$(curl -s -o /dev/null -w '%{http_code}' -d 'n=6950686f6e65&p=simulated-ap' $C/join)
 pmk=$(python3 -c "import hashlib;print(hashlib.pbkdf2_hmac('sha1',b'simulated-ap',b'iPhone',4096,32).hex())")
 check "join: 303, PMK = PBKDF2(password, name)" '[[ $code == 303 && "$(tail -1 "$T/k/cmds")" == "join 6950686f6e65 $pmk" ]]'
-check "saved 0600" '[[ "$(stat -c %a "$T/state/op2netd/networks")" == 600 && "$(grep ^6950686f6e65 "$T/state/op2netd/networks")" == "6950686f6e65 $pmk" ]]'
+check "saved 0600" '[[ "$(perm "$T/state/op2netd/networks")" == 600 && "$(grep ^6950686f6e65 "$T/state/op2netd/networks")" == "6950686f6e65 $pmk" ]]'
 curl -s -o /dev/null -d 'n=6950686f6e65&p=short' $C/join
-check "a 5-character password is refused" '[[ $(wc -l < "$T/k/cmds") == 1 ]]'
+check "a 5-character password is refused" '[[ $(lines "$T/k/cmds") == 1 ]]'
 page=$(curl -s $C/)
 check "refusal shown once on the page" '[[ "$page" == *"class=\"note\">A WPA2 password has 8 to 63"* && "$(curl -s $C/)" != *"class=\"note\""* ]]'
 check "saved: tap joins (button), menu: change password, forget" '[[ "$page" == *"value=\"6950686f6e65\"><button class=\"pick\"><span class=\"name\">iPhone</span><span class=\"meta\">saved &middot;"*"<summary>"*"href=\"/join?n=6950686f6e65\">Change password"*"Forget this network"* ]]'
@@ -37,9 +45,9 @@ check "tap a saved network: its saved PMK, file unchanged" '[[ "$(tail -1 "$T/k/
 curl -s -o /dev/null -d 'n=6950686f6e65&p=' $C/join
 check "empty password field on a saved one: saved PMK kept" '[[ "$(tail -1 "$T/k/cmds")" == "join 6950686f6e65 $pmk" && "$(grep ^6950686f6e65 "$T/state/op2netd/networks")" == "6950686f6e65 $pmk" ]]'
 check "change-password page for a saved one" '[[ "$(curl -s "$C/join?n=6950686f6e65")" == *"New password (empty: keep the saved one)"* ]]'
-before=$(wc -l < "$T/k/cmds")
+before=$(lines "$T/k/cmds")
 curl -s -o /dev/null -d 'n=3c623e3c2f623e&p=' $C/join
-check "WPA2 network, not saved, empty password: refused, not saved as open" '[[ $(wc -l < "$T/k/cmds") == $before && "$(cat "$T/state/op2netd/networks")" != *3c623e3c2f623e* && "$(curl -s $C/)" == *"needs a password: not joined"* ]]'
+check "WPA2 network, not saved, empty password: refused, not saved as open" '[[ $(lines "$T/k/cmds") == $before && "$(cat "$T/state/op2netd/networks")" != *3c623e3c2f623e* && "$(curl -s $C/)" == *"needs a password: not joined"* ]]'
 curl -s -o /dev/null -d 'n=43616665&p=' $C/join
 curl -s -o /dev/null -d 'name=My+Net%21&p=password123' $C/join
 check "open network, typed name" '[[ "$(tail -2 "$T/k/cmds" | head -1)" == "join 43616665 -" && "$(tail -1 "$T/k/cmds")" == "join 4d79204e657421 "* ]]'
@@ -54,9 +62,9 @@ adv=$(curl -s "$C/net?n=6950686f6e65")
 check "advanced page: switches, IPv4 choice, DNS fields, the network's values as hints" '[[ "$adv" == *"<h1>iPhone</h1>"*"name=\"auto\" checked"*"<option value=\"dhcp\" selected>"*"placeholder=\"172.20.10.6\""*"name=\"d1\" value=\"\" placeholder=\"172.20.10.1\""*"name=\"dnsauto\" checked"* ]]'
 check "advanced page of a network not saved: join it first" '[[ "$(curl -s "$C/net?n=43616666")" == *"Join this network from the list first"* ]]'
 check "menu and details link to Advanced" '[[ "$(curl -s $C/)" == *"href=\"/net?n=6950686f6e65\" style="*">Advanced&hellip;</a>"*"href=\"/net?n=6950686f6e65\">Advanced&hellip;</a><a href=\"/join?n=6950686f6e65\">Change password"* ]]'
-before=$(wc -l < "$T/k/cmds")
+before=$(lines "$T/k/cmds")
 code=$(curl -s -o /dev/null -w '%{http_code}' --data-urlencode 'n=6950686f6e65' -d 'ipm=dhcp&d1=9.9.9.9&d2=149.112.112.112&d3=' --data-urlencode 'search=lan, example.com' $C/net)
-check "DNS + search saved (switches off: no auto-join, only these servers), no rejoin for a DNS change" '[[ $code == 303 && "$(grep ^6950686f6e65 "$T/state/op2netd/networks")" == "6950686f6e65 $pmk auto=0 dns=9.9.9.9,149.112.112.112 dnsauto=0 search=lan,example.com" && $(wc -l < "$T/k/cmds") == $before ]]'
+check "DNS + search saved (switches off: no auto-join, only these servers), no rejoin for a DNS change" '[[ $code == 303 && "$(grep ^6950686f6e65 "$T/state/op2netd/networks")" == "6950686f6e65 $pmk auto=0 dns=9.9.9.9,149.112.112.112 dnsauto=0 search=lan,example.com" && $(lines "$T/k/cmds") == $before ]]'
 touch "$T/k/wl0_up"; sleep 3.5
 check "configd gets those DNS servers (in order) and search domains" '[[ "$(tail -1 "$T/k/published")" == *"172.20.10.6 255.255.255.240 172.20.10.1 9.9.9.9 149.112.112.112 lan example.com "* ]]'
 page=$(curl -s $C/)
@@ -87,9 +95,33 @@ PID=$!
 sleep 4.5
 check "idle at start: joins the saved network it hears (Cafe), once" '[[ "$(cat "$T/k/cmds")" == "join 43616665 -" ]]'
 kill $PID; wait $PID 2>/dev/null || true
-sed -i 's/^43616665 -$/43616665 - auto=0/' "$T/state/op2netd/networks"; : > "$T/k/cmds"
+sedi 's/^43616665 -$/43616665 - auto=0/' "$T/state/op2netd/networks"; : > "$T/k/cmds"
 "$T/netd" > /dev/null 2>&1 &
 PID=$!
 sleep 4.5
 check "auto-join off: not joined automatically" '[[ ! -s "$T/k/cmds" ]]'
+# alerts (host.c: k/notes, one line each; k/sb_down = SpringBoard not up yet). The loop reads the state every 3 s.
+N="$T/k/notes"; ST="$T/k/net.op2wlan_state"; rm -f "$N"
+printf 'connected 6950686f6e65 172.20.10.6/28' > "$ST"; sleep 4.5
+check "alert: connected, the name and address, closes after 6 s" '[[ "$(tail -1 "$N")" == "Wi-Fi connected | iPhone / 172.20.10.6/28 | 6" ]]'
+printf 'connected 6950686f6e65 172.20.10.7/28' > "$ST"; sleep 4.5
+check "same network, new address: no second alert" '[[ $(lines "$N") == 1 ]]'
+printf 'idle' > "$ST"; sleep 4.5
+check "alert: connection lost (nothing asked for on the page), 30 s" '[[ "$(tail -1 "$N")" == "Wi-Fi connection lost | Lost the connection to iPhone."*" | 30" ]]'
+printf 'failed 3c623e3c2f623e STEP 5 FAIL: no answer' > "$ST"; sleep 4.5
+check "alert: could not join, the reason, stays until OK" '[[ "$(tail -1 "$N")" == "Could not join Wi-Fi | <b></b> / STEP 5 FAIL: no answer | 0" ]]'
+printf 'joining 3c623e3c2f623e' > "$ST"; sleep 4.5; printf 'failed 3c623e3c2f623e STEP 5 FAIL: no answer' > "$ST"; sleep 4.5
+check "the same network fails again (automatic joining): no second alert" '[[ $(lines "$N") == 3 ]]'
+printf 'connected 43616665 10.0.0.5/24' > "$ST"; sleep 4.5
+curl -s -o /dev/null -X POST $C/leave; printf 'idle' > "$ST"; sleep 4.5
+check "Disconnect on the page: connected alert, then no lost alert" '[[ $(lines "$N") == 4 && "$(tail -1 "$N")" == "Wi-Fi connected | Cafe / 10.0.0.5/24 | 6" ]]'
+curl -s -o /dev/null -X POST $C/alerts
+page=$(curl -s $C/)
+printf 'connected 43616665 10.0.0.5/24' > "$ST"; sleep 4.5
+check "alerts off from the page: switch shows Off, no alert" '[[ "$page" == *"Off: no alert"*"Turn alerts on"* && -e "$T/state/op2netd/alerts-off" && $(lines "$N") == 4 ]]'
+curl -s -o /dev/null -X POST $C/alerts; printf 'idle' > "$ST"; sleep 4.5
+check "alerts on again (this idle comes 9 s after the Disconnect: still no lost alert)" '[[ "$(curl -s $C/)" == *"Turn alerts off"* && ! -e "$T/state/op2netd/alerts-off" && $(lines "$N") == 4 ]]'
+touch "$T/k/sb_down"; printf 'connected 43616665 10.0.0.5/24' > "$ST"; sleep 4.5
+before=$(lines "$N"); rm -f "$T/k/sb_down"; sleep 6
+check "SpringBoard not up yet: the alert waits, then shows (tried every 5 s)" '[[ $before == 4 && $(lines "$N") == 5 && "$(tail -1 "$N")" == "Wi-Fi connected | Cafe"* ]]'
 exit $fail

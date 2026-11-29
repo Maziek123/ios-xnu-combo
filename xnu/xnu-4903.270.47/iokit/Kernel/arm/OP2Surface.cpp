@@ -1216,8 +1216,27 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			new_seed = op2_surface_get_seed(s);
 		} else {
 			new_seed = OSIncrementAtomic((volatile SInt32 *)op2_surface_seed(s)) + 1;
-			if (op2_gpu_renders() && s->kernelBuffer != NULL)
+			if (op2_gpu_renders() && s->kernelBuffer != NULL) {
+				/* timed: a full-screen surface is 11 MB of dc civac, in the unlocking thread (backboardd) */
+				static uint64_t sN, sSumUs, sMaxUs, sBytes;
+				uint64_t t0 = mach_absolute_time();
 				op2_civac((vm_offset_t)s->kernelBuffer, (vm_size_t)s->allocSize);
+				uint64_t us = ((mach_absolute_time() - t0) * 10) / 192;
+				sN++;
+				sSumUs += us;
+				sBytes += s->allocSize;
+				if (us > sMaxUs) {
+					sMaxUs = us;
+				}
+				if ((sN % 128) == 0) {
+					char who[20];
+					proc_selfname(who, sizeof(who));
+					IOLog("OP2 SURF PERF: 128 write unlocks cleaned %llu MB in %llu ms (avg %llu us, max %llu us; "
+					    "last by %s, surface %u %ux%u)\n", sBytes >> 20, sSumUs / 1000, sSumUs / 128, sMaxUs, who,
+					    s->id, s->width, s->height);
+					sSumUs = sMaxUs = sBytes = 0;
+				}
+			}
 		}
 		__asm__ volatile("dmb sy" ::: "memory");
 		static uint32_t op2_surf_unlocks_logged = 0;
