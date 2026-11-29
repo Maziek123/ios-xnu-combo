@@ -5,30 +5,30 @@ Qualcomm Snapdragon 810 / MSM8994) through a custom port of Apple's open-source 
 Qualcomm's own bootloader into a small shim, XNU takes over, mounts a real HFS+ root on the eMMC, and runs
 launchd, backboardd and SpringBoard to the Lock Screen and Home Screen.
 
-The kernel lives in its own repository: [Veerhooda/xnu](https://github.com/Veerhooda/xnu) (branches `main` and `msm8994`, kept identical);
-clone it to `xnu/xnu-4903.270.47` inside this checkout.
+The kernel is in this repository, `xnu/xnu-4903.270.47` (the whole tree, about 4,200 files; first taken from
+[Veerhooda/xnu](https://github.com/Veerhooda/xnu), do not clone that over it): one clone of this repo is enough.
 
 ---
 
-## Status (2026-11-26)
+## Status (2026-11-29)
 
 | Area | State | Evidence |
 |---|---|---|
 | Boot | LK `boot.img` → shim → XNU → launchd → SpringBoard, Lock Screen and Home Screen | every round in `logs/` |
-| CPU | 4 × Cortex-A53 with thermal management (TSENS, throttle at 70 °C, cutoff at 90 °C) | `OP2 TOP:` lines with temperature |
+| CPU | 4 × Cortex-A53 with thermal management (TSENS, throttle at 70 °C, cutoff at 90 °C); idle governor: 768 MHz after 2 s without touches or frames, 1536 MHz on the next one (`op2gov=0` off). Under load the throttle still flaps at 70 °C | `OP2 TOP:`, `OP2 GOV:` lines |
 | Storage | SDHCI eMMC 5.0, multi-block reads (CMD18) with a boot self-test, journaled HFS+ root | `OP2 eMMC MULTI: … fails=0` |
-| Display | MDP5 command-mode panel, double-buffered (`op2fb_double`, default on), SwapWait honoured; block downsampler 1242×2208 → 1080×1920 in ~6 ms, ~8 ms per present | `OP2 FB PERF:` / `OP2 FB: downsample` lines |
-| Input | Synaptics S3320 touch; Home = a touch starting on the bottom strip (centre third), sent through `OP2Buttons`; no synthetic input by default (`op2_autoinput=0`) | `OP2I2C: Home key` lines |
-| **GPU (Adreno 430)** | **Composites the UI on the hardware** (`metal=3`: home/lock screens, dock blur); OrangeTree game still blank (SpriteKit pipelines fail in the shim) | [docs/GPU-PLAN.md](docs/GPU-PLAN.md) |
-| **USB serial + shell** | CDC-ACM live kernel log; root `dash` shell with job control and toybox applets | [docs/USB-CONSOLE-PLAN.md](docs/USB-CONSOLE-PLAN.md) |
-| **USB Ethernet + SSH** | Composite CDC-ECM (`ue0` 192.168.7.2), `ping` works; dropbear SSH: exec, `scp -O`, pubkey auth | [docs/USB-CONSOLE-PLAN.md](docs/USB-CONSOLE-PLAN.md) |
-| Battery | `OP2Battery` (PMI8994 fuel gauge → `IOPMPowerSource`) is in the kernel; not yet checked against a meter | kernel source |
+| Display | MDP5 command-mode panel (JDI JD35695), double-buffered (`op2fb_double`, default on), SwapWait honoured; block downsampler 1242×2208 → 1080×1920, ~8 ms per present. **No tearing**: the panel's TE signal gates each transfer (tear check, `op2te=0` off) and the boot progress bar is drawn into the back buffer. With TE, kicks are 33.4 ms apart, so the panel shows at most 30 fps for now | `OP2 FB TE:`, `OP2 FB PERF:` lines |
+| Input | Synaptics S3320 touch; Home = a touch starting on the bottom strip (x 330-750 of 1080), sent once through `OP2Buttons`; touches and Home reach backboardd only (every other HID client gets an empty queue of its own); a tap on a sleeping screen wakes and opens the lock screen (`op2wakeunlock=0` off); iOS's display-sleep request is answered with a wake, so the lock screen never freezes (`op2nosleep=0` off); 5 quick Home presses on a stuck screen, or a frozen-UI watchdog, restart backboardd (`op2respring=0`, `op2freeze=0`). No synthetic input otherwise (`op2_autoinput=0`) | `OP2I2C: Home key`, `OP2 FB: display sleep answered` lines |
+| **GPU (Adreno 430)** | **Composites the UI on the hardware** (`metal=3`), ~43 fps rendered. The kernel installs the GPU userland (`OP2Metal.bundle`, `/usr/local/lib/op2mtl.dylib`) before launchd (`op2gpu_sync=0` off): the rootfs on the phone had neither, so until 2026-11-29 iOS drew on the CPU (backboardd 200%+, 30 fps) and crashed leaving apps. Three QuartzCore pipelines are not on the GPU yet (`downsample_4`, `narrow_blur_23`, an uber variant): blurred backgrounds come out black or slow. The SpriteKit test game is still blank | `OP2 SHELL: GPU userland: 4 of 4`, `G GPU rendering through op2mtl` |
+| **USB serial + shell** | CDC-ACM live kernel log (works). The root `dash` shell (job control, toybox applets) needs op2shell on the phone: not there now, and not buildable on the new Mac yet (its dash/toybox/dropbear builds and SSH key were lost on 2026-11-28) | [docs/USB-CONSOLE-PLAN.md](docs/USB-CONSOLE-PLAN.md) |
+| **USB Ethernet + SSH** | Composite CDC-ECM (`ue0` 192.168.7.2), `ping` works; dropbear SSH (exec, `scp -O`, pubkey auth) also needs op2shell, as above | [docs/USB-CONSOLE-PLAN.md](docs/USB-CONSOLE-PLAN.md) |
+| Battery | `OP2Battery` (PMI8994 → `IOPMPowerSource`): percentage from the fuel gauge's SOC register (unverified; it jumps while charging); the voltage is not measured but computed from it (3600 + 6 × percent mV) | `OP2Battery: soc` lines |
 | **Internet over USB** | Through the Mac's NAT: configd makes `ue0` primary, DNS + HTTP verified from the phone ([setup](docs/SETUP.md)) | `op2net example.com` → `200 OK` |
 | Safari | Loads sites over HTTPS with JavaScript (JIT on): Google, Wikipedia, YouTube, apple.com (heavy sites still rough) | photos on the phone |
 | **Wi-Fi (QCA6174 on PCIe)** | **iOS uses it: Safari over Wi-Fi**, networks chosen on the phone (`wifi=12`, a page at `http://127.0.0.1:8080`: join, details, per-network IPv4/DNS settings); fast.com 8 Mbit/s down, 21 up. Scan, join, WPA2, DHCP, then `wl0`, a network interface iOS routes through, all encrypted by the chip. Still 802.11g rates, polled; no status-bar icon yet ([below](#wi-fi-bring-up-step-by-step)) | `OP2 WIFI: 8: STEP 8 PASS` and `op2netd: wl0 published` |
-| Bluetooth (same chip, over a UART) | Step 1 (`bt=2`, [below](#bluetooth-bring-up)): the chip was once found running on its UART lines, but after our reset it stays silent (5 s, also with WLAN_EN high) | `OP2 BT: RESULT` |
-| Not working yet | Bluetooth beyond step 1, the Wi-Fi icon and Settings' Wi-Fi switch (iOS's own `wifid` sees no Wi-Fi hardware), RTC (clock does not keep time yet; step 1 reads it, README "Clock (RTC)") | [docs/NEXT-PLAN.md](docs/NEXT-PLAN.md) |
-| Known issues | brief pale/partial frames while scrolling; logd SIGBUS/SIGSEGV loop, Spotlight extensions SIGABRT loop, occasional SpringBoard SIGSEGV | [CLAUDE.md](CLAUDE.md) |
+| Bluetooth (same chip, over a UART) | Steps 1 and 2 ([below](#bluetooth-bring-up)): the UART runs, but the chip sends nothing after our reset, by itself or to Qualcomm's and HCI's first commands | `OP2 BT: RESULT` |
+| Not working yet | Bluetooth (no answer from the chip), the Wi-Fi icon and Settings' Wi-Fi switch (iOS's own `wifid` sees no Wi-Fi hardware: Settings shows Wi-Fi "Off" while it works), RTC at boot (step 1 reads it; the clock starts at a fixed date until iOS gets network time; [below](#clock-rtc)) | [docs/NEXT-PLAN.md](docs/NEXT-PLAN.md) |
+| Known issues | blurred backgrounds (lock-screen wallpaper when dimmed, the shut-down screen) black or slow; syslogd uses a full core from the UI's start; `assistivetouchd` SIGSEGV in IOKit when AssistiveTouch is on; logd SIGSEGV, itunescloudd SIGABRT; a few half-black frames as the UI first appears | [CLAUDE.md](CLAUDE.md) |
 
 Between 2026-11-14 and 11-16 another AI agent worked on this tree. Its SpringBoard injection (a 2048 game inside
 SpringBoard, a passcode-lockout bypass, scripted input) left the phone slow and locked out; it was removed on
@@ -50,6 +50,7 @@ Everything here was measured on the phone; the details and logs are in [docs/GPU
 | **G4c** stray writes (fixed) | The uber shader at full panel size wrote outside its buffers. Root cause was dead private-memory stores past fd4's fixed 8 KB buffer; `tools/mesa-op2/ir3-fd4-pvtmem.patch` drops them. |
 | **G4d/G4e** SMMU translation | Real SMMU translation for the A430 (boot-arg `gpu_xl`, off by default, 4 KB identity pages): stray GPU writes fault and are dropped instead of corrupting kernel memory. Full-size draws pixel-correct with zero faults. |
 | **G5** Metal on the Adreno | `op2mtl` (Mesa fd4 behind a C API) plus the `OP2Metal` shim: with `metal=3` CoreAnimation composites the home screen, lock screen and dock blur on the GPU. Open: the OrangeTree game shows blank (SpriteKit pipelines return NULL). |
+| **G5 again** (2026-11-29) | Rebuilt on the new Mac (Mesa against hakios-xnu-kernel `02a3784c`, our patches unchanged) and installed by the kernel at boot, since the phone's rootfs had neither file: backboardd and SpringBoard render through op2mtl (FD430), ~43 fps, shader cache on the phone. Open: `downsample_4`, `narrow_blur_23` and one uber variant are "not on the GPU". |
 
 ### Wi-Fi bring-up, step by step
 
@@ -82,8 +83,7 @@ Each change is checked first in a host simulation of the chip (and, for steps 5 
 | **8** interface for iOS | 11 | **Passes on the phone: Safari loads google.com over Wi-Fi** (2026-11-26; also passes the simulation, scenarios 33 and 34). After step 7, `wl0`, a network interface for iOS (`bsd/dev/op2_wlan.c`, built like the USB link's `ue0`), gets the lease's address; the kernel publishes the lease in the sysctl `net.op2wlan`, and `op2shell` turns it into a configd service with Wi-Fi ahead of USB, so iOS takes its default route and DNS from the hotspot. Frames from iOS go out encrypted by the chip, up to 16 in flight; frames from the network go to iOS (which now answers ARP itself). The phone stays connected until the network ends it or the phone resets, with a status line (frames and bytes each way) every 60 s. Still polled, 802.11a/b/g rates, no power save. iOS learns about wl0 from op2netd, which the kernel puts on the phone and starts itself ([below](#testing-step-8-wi-fi-for-ios)). |
 | **Manager** choose networks on the phone | 12 | **Passes on the phone** (progress row 23: joined a home router from the page, Safari over Wi-Fi, 8/21 Mbit/s; row 24: the page's settings); also the simulation (scenarios 35 to 37) and op2netd's page in a host test (`tools/op2netd-test/run.sh`). After step 4 the driver stays up and op2netd, which the kernel already starts, serves a Wi-Fi page at `http://127.0.0.1:8080` in Safari ([below](#choosing-a-network-on-the-phone-wifi12)): nearby networks, join with a password, disconnect, forget, Wi-Fi off. Steps 5 to 8 run again for each join. No rebuild for a new network; `wifi-network.txt` becomes optional (if present, that network is joined first). |
 
-Next: `wifi=12 bt=2 op2wifid=2` (S1: what `wifid` does with an `IO80211Interface`; Bluetooth step 1's second
-version; the kept log at TWRP's real layout); then faster rates (HT), DHCP renewal, the range extender's DHCP (it
+Next: why `op2wifid=2` (S2) froze its boot; then faster rates (HT), DHCP renewal, the range extender's DHCP (it
 answered on the third discover once, 2026-11-27), power save, interrupts instead of polling.
 
 #### Progress so far (2026-11-23 to 11-26)
@@ -158,7 +158,7 @@ and the `wl0 up N s:` status lines that follow every 60 s (the counts grow while
 stays on Wi-Fi until the boot's `op2_deadline` (2 h with `tools/build-daily.sh`) or until you shut it down.
 
 1. Nothing to install by hand. iOS only uses wl0 once something tells configd (iOS's network configuration daemon)
-   that wl0 is the network, with its router and DNS. That is **op2netd** (`userland/op2netd`, ~50 KB), which
+   that wl0 is the network, with its router and DNS. That is **op2netd** (`userland/op2netd`, ~105 KB), which
    `tools/build-xnu.sh` compiles with the Xcode SDK and builds into the kernel (`[op2netd] embedding op2netd: N bytes`).
    At every boot, before launchd starts, the kernel writes it to `/usr/sbin/op2netd` when it differs
    (`bsd/kern/op2_shell_sync.c`), and when launchd starts Apple's Wi-Fi daemon `/usr/sbin/wifid` (it has no Apple
@@ -297,9 +297,11 @@ saved when the network time is known.
 
 Our unit's volume/power buttons are broken, so nothing here relies on them (a unit with working buttons
 behaves the same). Every boot is a RAM boot of a freshly built image, with a software deadline that resets
-the phone back into TWRP, where the kernel log is pulled from ramoops. The phone has a root shell two ways:
-over USB serial (`screen /dev/cu.usbmodem*`, `op2#` prompt) and over SSH (`ssh root@192.168.7.2`, set the Mac
-side to 192.168.7.1 first — see [docs/USB-CONSOLE-PLAN.md](docs/USB-CONSOLE-PLAN.md)).
+the phone back into TWRP, where the kernel log is pulled from ramoops. While it runs,
+`screen /dev/cu.usbmodem* 115200` shows the live kernel log over USB. With op2shell on the phone (not there now)
+the same port gives a root shell (`op2#` prompt), and SSH works over USB (`ssh root@192.168.7.2`, the Mac side set
+to 192.168.7.1 first — see [docs/USB-CONSOLE-PLAN.md](docs/USB-CONSOLE-PLAN.md)). To see the screen itself during a
+round, `tools/camgrab/grab.sh` saves frames from an iPhone camera app on the Mac (Iriun or Camo).
 
 ```bash
 bash tools/round.sh                 # build kernel + boot image, RAM-boot, wait for the reset, save the log
@@ -312,7 +314,9 @@ cat logs/last-summary.txt           # summary; full logs in logs/daily-*.log
 * `tools/pull-log.sh` pulls `/sys/fs/pstore/console-ramoops-0` and writes the summary.
 * `tools/rootfs-journal.sh` rebuilds the journaled rootfs from the clean image, installs the GPU driver, OP2Metal,
   games and the USB shell/SSH launcher with its launchd job, and streams it to userdata
-  (needs `sudo` on the Mac for file ownership inside the image).
+  (needs `sudo` on the Mac for file ownership inside the image). It **erases the phone's iOS userdata** and needs the
+  iOS images in `out/` (`ios12-userdata-fixA.dmg`, `038-87140-050.dmg`), which were lost on 2026-11-28. Not needed
+  for the GPU userland or op2netd: the kernel installs those itself at boot.
 
 ### Safety rules (the phone is hard to recover)
 
@@ -330,7 +334,7 @@ cat logs/last-summary.txt           # summary; full logs in logs/daily-*.log
 bash tools/mesa-host.sh             # Mesa + AIR front end for this Mac (out/mesa-host): air2nir, ir3_compiler
 bash tools/ca-sweep.sh              # every QuartzCore function through AIR -> NIR -> ir3 for the A430
 bash tools/ca-compile-captured.sh   # CoreAnimation's real pipelines, with the constants captured on the phone
-bash tools/mesa-ios.sh              # Mesa + freedreno cross-built for iOS 12 (out/mesa-ios): air_run
+bash tools/mesa-ios.sh              # Mesa + freedreno cross-built for iOS 12 (out/mesa-ios): op2mtl.dylib, air_run
 make -C userland/op2gpu test        # the CP blit library against its fake GPU
 ```
 
@@ -343,9 +347,13 @@ Getting a program onto the phone and started:
   `launchd_unsecure_cache=1` lets launchd accept it). A plist dropped into `LaunchDaemons/` alone is ignored.
 * `tools/fc-from-log.py` turns OP2Metal's function-constant capture lines (boot with `metal=2`) into compiler input.
 
-Host requirements: macOS on Apple Silicon, Xcode 10.3 at `~/xcode-10.3` (its iPhoneOS 12.4 SDK
-and libc++ headers; override with `XCODE_ROOT`), Python 3, `adb`/`fastboot`.
-Mesa's build tools (meson, ninja, bison 3.8) are installed by the scripts into `out/`, not system-wide.
+Host requirements: macOS (built on an Intel Mac with macOS 13.6 since 2026-11-29; Apple Silicon before), Xcode 10.3 at
+`~/xcode-10.3` (its iPhoneOS 12.4 SDK and libc++ headers; override with `XCODE_ROOT`), the Command Line Tools, Python 3,
+`adb`/`fastboot`, and LLVM's `ld.lld` and `llvm-objcopy` for the shim (MacPorts `clang-15` and `llvm-15`; Homebrew's
+`llvm` works too). The Mesa scripts need hakios's Mesa tools in `reference/hakios-xnu-kernel/tools/mesa`
+(hakios-xnu-kernel commit `02a3784c`, its `metal/tools/mesa`; not in this repository); Mesa's build tools (meson,
+ninja, bison 3.8) are installed by the scripts into `out/`, not system-wide. op2netd's host test needs OpenSSL
+(MacPorts `openssl`).
 `sh`/`dash`/`toybox`/`dropbear` userland pieces: `bash tools/build-toybox.sh`, `bash tools/build-dropbear.sh`,
 then `bash tools/build-op2shell.sh` (embeds everything + your `~/.ssh/id_ed25519.pub`; `--install` in TWRP).
 See [docs/SETUP.md](docs/SETUP.md) for the full replication guide (file placement, build order, loop).
@@ -367,12 +375,15 @@ See [docs/SETUP.md](docs/SETUP.md) for the full replication guide (file placemen
   [audit](docs/AUDIT-2026-11-11.md), [how it boots](docs/HOW-IT-BOOTS.md),
   [kernel changes](docs/OP2_KERNEL_CHANGES.md), [hacks](docs/HACKS.md), history.
 * `history/` — private by design (AI chat transcripts, session prompts); gitignored, never pushed.
+* [`tools/camgrab/`](tools/camgrab/) — frames of the phone's screen from an iPhone camera app (Iriun, Camo), and a
+  tool that finds the frames that change.
 * [`userland/op2shell/`](userland/op2shell/) — the root-shell/SSH launcher (dash+toybox+dropbear+scp).
 * `tools/env.sh` — shared host paths (`XCODE_ROOT`, SDKs); every build script sources it.
 * [`CLAUDE.md`](CLAUDE.md) — short working notes: current state, loop, rules.
 * `kernel-backup/` — copies of kernel sources before risky edits.
-* Not in the repository: `xnu/` (its own repo), `reference/`, `research/`, `logs/`, `backup/`, `out/`, `history/` —
-  device dumps, Apple binaries and build output.
+* Not in the repository: `reference/` (peer trees such as the hakios checkout), `logs/`, `backup/`, `history/`, the
+  Wi-Fi firmware, and build output (`out/` except the shim's few tracked objects, `xnu/.../BUILD/`, boot images).
+  `research/` (notes, the phone's device tree) and the kernel tree `xnu/` are in it.
 
 ---
 

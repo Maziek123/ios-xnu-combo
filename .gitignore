@@ -19,3 +19,5 @@
 /xnu/xnu-4903.270.47/BUILD/
 /userland/OP2Metal/build/
 /tools/camgrab/camgrab.app/
+# private: AI chat transcripts, session prompts (README "Repository layout")
+/history/
