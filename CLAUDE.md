@@ -153,5 +153,18 @@ delegation refusals (dasd) and code-signing "allowing" page notes not logged at 
   xpcd cache, patched SpringBoard, and made the slow bilinear downsampler + 1242x2208 carveout surfaces.
   All reverted 2026-11-17 (phone: stock SpringBoard, xpcd_cache = backup/rootfs/xpcd_cache.dylib.op2shell,
   the two dylibs replaced by an empty one; originals backup/rootfs/*.otherai*). Do not reintroduce.
-- Reference for GPU: hakios (MIT) github.com/oosexgang/hakios-xnu-kernel (Metal driver,
-  AIR->NIR front end tools/mesa/air). Mesa 25.0.x needed (ir3 for chip 0x04030002).
+- Reference for GPU: hakios (MIT) github.com/oosexgang/hakios-xnu-kernel (Metal driver, AIR->NIR front end: at our
+  pin 02a3784c in metal/tools/mesa (build against that); at HakiOS HEAD it moved to components/metal/). Mesa 25.0.x
+  needed (ir3 for chip 0x04030002). Blur pipelines: no HakiOS fix; closest is their "metal-glass" Darwin 27
+  QuartzCore shaders through ir3 (56f537d1, 7525fb8c, 8b05bf0b), port by hand.
+- Next (2026-11-29, from HakiOS's history):
+  RTC step 2 = HakiOS's design (6d5139e9; credit in README): RTC read-only; op2netd saves the offset in
+  /private/var/db after an NTP jump; the kernel reads it before launchd (like op2_shell_sync.c) and sets RTC + offset,
+  never backwards, never more than 10 years past the build; no offset: build time raised to the newest volume time
+  (5cfba6b0).
+  Bluetooth step 2 leads after the 32 kHz sleep clock (hci_qca needs it for QCA6174): try several UART
+  configurations until HCI_Reset answers; power the RF reference clock; check the chip's ready pin
+  (HakiOS Documentation/bluetooth.md, WCN6750).
+  Other iOS: 13-15 easy path (ARMv8.0); 16-27 possible in principle (HakiOS runs Darwin 26/27 without PAC via
+  pacstrip.c + a64emu.c); our gap is ARMv8.1+ (LSE atomics need LL/SC loops, LDAPR, maybe FP16/dot/RDM) + RAM.
+  First step if wanted: census of v8.1+ instructions in an iOS 16/26 shared cache.
