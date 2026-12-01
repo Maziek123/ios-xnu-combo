@@ -812,3 +812,6 @@ options		SCHED_PREEMPTION_DISABLE_DEBUG # <sched_preemption_disable_debug>
 
 # support for system call rejection/tracing
 options		CONFIG_DEBUG_SYSCALL_REJECTION	# <config_debug_syscall_rejection>
+
+# OP2 (MSM8994): Apple HFS built into the kernel (bsd/op2_hfs), as on main
+options		OP2_HFS		# Built-in Apple OSS HFS (OnePlus 2)	# <op2_hfs>
