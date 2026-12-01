@@ -280,11 +280,107 @@ register_and_init_prng(struct cckprng_ctx *ctx, const struct cckprng_funcs *func
 	cc_clear(sizeof(erandom), &erandom);
 }
 
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+/*
+ * OP2 (carried over from main's xnu-4903 op2_prng, adapted to 8020's cckprng interface): the kernel PRNG that
+ * corecrypto.kext registers on an iPhone. This kernel loads no kexts, so read_random() called a NULL
+ * prng_funcs.refresh (first iOS 15 boot, 2026-12-01). Same generator as iOS 12: a NIST HMAC-SHA256 DRBG from the
+ * corecrypto sources xnu ships (as early_random() uses), seeded from the boot seed, timebase as nonce.
+ * One DRBG for all CPUs behind a spinlock (8020 calls generate per CPU without locking; I9 brings 4 CPUs back).
+ * Not yet: periodic reseeding from the entropy pool (refresh is a no-op, as on iOS 12, where only explicit
+ * reseeds mixed new data in).
+ */
+static struct {
+	uint8_t drbg_state[2048];
+	struct ccdrbg_info drbg_info;
+	const struct ccdrbg_nisthmac_custom drbg_custom;
+} op2_prng = {
+	.drbg_custom = {
+		.di = &ccsha256_ltc_di,
+		.strictFIPS = 0,
+	},
+};
+static struct cckprng_ctx op2_prng_kctx;
+decl_simple_lock_data(static, op2_prng_lock);
+
+static void
+op2_prng_init_with_getentropy(__unused struct cckprng_ctx *ctx, __unused unsigned max_ngens, size_t seed_nbytes,
+    const void *seed, size_t nonce_nbytes, const void *nonce, __unused cckprng_getentropy getentropy,
+    __unused void *getentropy_arg)
+{
+	const char ps[] = "xnu msm8994 kernel random";
+
+	simple_lock_init(&op2_prng_lock, 0);
+	ccdrbg_factory_nisthmac(&op2_prng.drbg_info, &op2_prng.drbg_custom);
+	assert(op2_prng.drbg_info.size <= sizeof(op2_prng.drbg_state));
+	int rc = ccdrbg_init(&op2_prng.drbg_info, (struct ccdrbg_state *)op2_prng.drbg_state, seed_nbytes, seed,
+	    nonce_nbytes, nonce, sizeof(ps) - 1, ps);
+	if (rc != CCDRBG_STATUS_OK) {
+		panic("op2_prng init failed: %d", rc);
+	}
+}
+
+static void
+op2_prng_initgen(__unused struct cckprng_ctx *ctx, __unused unsigned gen_idx)
+{
+}
+
+static void
+op2_prng_reseed(__unused struct cckprng_ctx *ctx, size_t nbytes, const void *seed)
+{
+	simple_lock(&op2_prng_lock, LCK_GRP_NULL);
+	int rc = ccdrbg_reseed(&op2_prng.drbg_info, (struct ccdrbg_state *)op2_prng.drbg_state, nbytes, seed, 0, NULL);
+	simple_unlock(&op2_prng_lock);
+	if (rc != CCDRBG_STATUS_OK) {
+		panic("op2_prng reseed failed: %d", rc);
+	}
+}
+
+static void
+op2_prng_refresh(__unused struct cckprng_ctx *ctx)
+{
+}
+
+static void
+op2_prng_generate(__unused struct cckprng_ctx *ctx, __unused unsigned gen_idx, size_t nbytes, void *out)
+{
+	simple_lock(&op2_prng_lock, LCK_GRP_NULL);
+	/* strictFIPS 0: the DRBG never asks for a reseed, so any error is fatal (as in read_erandom) */
+	int rc = ccdrbg_generate(&op2_prng.drbg_info, (struct ccdrbg_state *)op2_prng.drbg_state, nbytes, out, 0, NULL);
+	simple_unlock(&op2_prng_lock);
+	if (rc != CCDRBG_STATUS_OK) {
+		panic("op2_prng generate failed: %d", rc);
+	}
+}
+
+static const struct cckprng_funcs op2_prng_funcs = {
+	.initgen = op2_prng_initgen,
+	.reseed = op2_prng_reseed,
+	.refresh = op2_prng_refresh,
+	.generate = op2_prng_generate,
+	.init_with_getentropy = op2_prng_init_with_getentropy,
+};
+
+/* Registered on first use, as on iOS 12 (main's read_random): by then locks and the entropy pool exist. */
+static void
+op2_prng_bootstrap(void)
+{
+	if (!prng_ready) {
+		(void)early_random();   /* seeds bootseed[] from the booter, as early boot does */
+		register_and_init_prng(&op2_prng_kctx, &op2_prng_funcs);
+		kprintf("OP2: PRNG registered with built-in HMAC-SHA256 DRBG\n");
+	}
+}
+#endif /* ARM64_BOARD_CONFIG_MSM8994 */
+
 void
 random_cpu_init(int cpu)
 {
 	assert(cpu != master_cpu);
 
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	op2_prng_bootstrap();
+#endif
 	if (!prng_ready) {
 		panic("random_cpu_init: kernel prng has not been installed");
 	}
@@ -296,6 +392,11 @@ random_cpu_init(int cpu)
 void
 read_random(void * buffer, u_int numbytes)
 {
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	if (__improbable(!prng_ready)) {
+		op2_prng_bootstrap();
+	}
+#endif
 	prng_funcs.refresh(prng_ctx);
 	read_random_generate(buffer, numbytes);
 }

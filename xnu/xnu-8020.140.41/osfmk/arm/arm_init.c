@@ -372,6 +372,11 @@ arm_init(
 		/*
 		 * Select the advertised kernel page size.
 		 */
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+		/* MSM8994 Cortex-A57/A53 uses 4 KB hardware page granule (as on iOS 12) */
+		PAGE_SHIFT_CONST = ARM_PGSHIFT;
+		page_shift_user32 = PAGE_SHIFT_CONST;
+#else
 		if (args->memSize > 1ULL * 1024 * 1024 * 1024) {
 			/*
 			 * arm64 device with > 1GB of RAM:
@@ -389,6 +394,7 @@ arm_init(
 
 		/* 32-bit apps always see 16KB page size */
 		page_shift_user32 = PAGE_MAX_SHIFT;
+#endif /* ARM64_BOARD_CONFIG_MSM8994 */
 #ifdef  APPLETYPHOON
 		if (PE_parse_boot_argn("cpus_defeatures", &cpus_defeatures, sizeof(cpus_defeatures))) {
 			if ((cpus_defeatures & 0xF) != 0) {
@@ -519,6 +525,25 @@ arm_init(
 	const unsigned int serial_exists = serial_init();
 	kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
 	kprintf("kprintf initialized\n");
+
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	{
+		/* early memory layout, as on iOS 12 */
+		extern unsigned long gPhysBase, gPhysSize;
+		extern vm_offset_t mem_size;
+		extern uint64_t sane_size, max_mem;
+		extern vm_offset_t first_avail;
+		extern pmap_paddr_t avail_start, avail_end, real_avail_end;
+
+		kprintf("[MEM_DEBUG] xmaxmem=0x%llx, args->memSize=0x%llx, args->physBase=0x%llx\n",
+		    (uint64_t)xmaxmem, (uint64_t)args->memSize, (uint64_t)args->physBase);
+		kprintf("[MEM_DEBUG] gPhysBase=0x%lx, gPhysSize=0x%lx, page_shift=%u, page_size=%lu\n",
+		    gPhysBase, gPhysSize, PAGE_SHIFT_CONST, (unsigned long)PAGE_SIZE);
+		kprintf("[MEM_DEBUG] mem_size=0x%lx, sane_size=0x%llx, max_mem=0x%llx\n", (unsigned long)mem_size, sane_size, max_mem);
+		kprintf("[MEM_DEBUG] avail_start=0x%lx, avail_end=0x%llx, real_avail_end=0x%llx, first_avail=0x%lx\n",
+		    (unsigned long)avail_start, (uint64_t)avail_end, (uint64_t)real_avail_end, (unsigned long)first_avail);
+	}
+#endif /* ARM64_BOARD_CONFIG_MSM8994 */
 
 	serialmode = 0;
 	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {

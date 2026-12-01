@@ -742,7 +742,7 @@ kernel_bootstrap_thread(void)
 	sdt_early_init();
 #endif
 
-#ifndef BCM2837
+#if !defined(BCM2837) && !defined(MSM8994)
 	kernel_bootstrap_log("trust_cache_init");
 	trust_cache_init();
 #endif

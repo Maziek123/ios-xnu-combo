@@ -1450,6 +1450,15 @@ kalloc_type_create_zones_fixed(uint16_t *kt_skip_list_start,
 			continue;
 		}
 
+		/*
+		 * OP2 ios15: kalloc_type_apply_policy() spreads the whole budget (200) over the size classes in proportion
+		 * to their unique types. This kernel has far fewer types than Apple's, so 48/80/128-byte classes got 21-22
+		 * zones (boot-arg kt=6 table, 2026-12-01) and the assert fired; without asserts it would overrun
+		 * kt_zones_for_size[20]. Cap at 20: types are spread over the zones with j % n_zones below.
+		 */
+		if (n_zones > 20) {
+			n_zones = 20;
+		}
 		assert(n_zones <= 20);
 		zone_t kt_zones_for_size[20] = {};
 #if ZSECURITY_CONFIG(KALLOC_TYPE)

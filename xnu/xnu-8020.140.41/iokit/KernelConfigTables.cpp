@@ -32,8 +32,25 @@
  * Version 2.0.
  */
 
+#include <pexpert/arm64/board_config.h>
+
 const char * gIOKernelConfigTables =
     "("
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+    /* OP2 (from main): the platform expert for our device tree (still N56AP) and the CPU nubs */
+    "   {"
+    "     'IOClass'         = OP2PlatformExpert;"
+    "     'IOProviderClass' = IOPlatformExpertDevice;"
+    "     'IONameMatch'     = 'N56AP';"
+    "     'IOProbeScore'    = 10000:32;"
+    "   },"
+    "   {"
+    "     'IOClass'         = OP2CPU;"
+    "     'IOProviderClass' = IOPlatformDevice;"
+    "     'IONameMatch'     = 'arm,cortex-a53';"
+    "     'IOProbeScore'    = 10000:32;"
+    "   },"
+#endif
     "   {"
     "     'IOClass'         = IOPanicPlatform;"
     "     'IOProviderClass' = IOPlatformExpertDevice;"

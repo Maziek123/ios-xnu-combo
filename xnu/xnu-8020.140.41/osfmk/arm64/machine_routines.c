@@ -712,12 +712,59 @@ ml_get_machine_mem(void)
 	return machine_info.memory_size;
 }
 
+#ifdef ARM64_BOARD_CONFIG_MSM8994
+extern volatile uint32_t *op2_imem_reg;
+extern volatile uint32_t *op2_ps_hold_reg;
+extern volatile uint32_t *op2_wdt_reg;
+
+/*
+ * OnePlus 2 (from the iOS 12 kernel): restart into recovery (TWRP).
+ * Restart reason 0x77665502 in IMEM, download-mode cookies cleared, then
+ * PS_HOLD low drops the PMIC's power hold.
+ */
+void msm8994_panic_reset(void);
+void
+msm8994_panic_reset(void)
+{
+	printf("OP2: initiating autonomous panic reset to recovery...\n");
+
+	if (op2_imem_reg) {
+		/* Clear download mode cookies at 0x0 and 0x4 to prevent EDL/RAM-dump mode */
+		*(volatile uint32_t *)((uintptr_t)op2_imem_reg + 0x0) = 0;
+		*(volatile uint32_t *)((uintptr_t)op2_imem_reg + 0x4) = 0;
+		/* Set restart reason to 0x77665502 (boot-recovery) at 0x65c */
+		*(volatile uint32_t *)((uintptr_t)op2_imem_reg + 0x65c) = 0x77665502;
+		__asm__ volatile ("dmb sy" ::: "memory");
+	}
+
+	/* Direct MMIO write 0 to PS_HOLD (0xfc4ab000) */
+	if (op2_ps_hold_reg) {
+		*op2_ps_hold_reg = 0;
+		__asm__ volatile ("dmb sy" ::: "memory");
+	}
+
+	volatile uint32_t *ps_hold = (volatile uint32_t *)ml_io_map(0xfc4ab000, 0x1000);
+	if (ps_hold) {
+		*ps_hold = 0;
+		__asm__ volatile ("dmb sy" ::: "memory");
+	}
+
+	for (volatile int i = 0; i < 2000000; i++) {
+		__asm__ volatile ("nop");
+	}
+	return;
+}
+#endif /* ARM64_BOARD_CONFIG_MSM8994 */
+
 __attribute__((noreturn))
 void
 halt_all_cpus(boolean_t reboot)
 {
 	if (reboot) {
 		printf("MACH Reboot\n");
+#ifdef ARM64_BOARD_CONFIG_MSM8994
+		msm8994_panic_reset();
+#endif
 		PEHaltRestart(kPERestartCPU);
 	} else {
 		printf("CPU halted\n");
@@ -2652,3 +2699,12 @@ ml_cluster_wfe_timeout(uint32_t wfe_cluster_id)
 #endif
 	return wfet;
 }
+
+#if !XNU_MONITOR
+/* OP2 ios15: arm_vm_init() calls this unconditionally; Apple's definition (which enables the PPL) is not in the
+ * open-source xnu-8020. MSM8994 has no PPL (XNU_MONITOR 0): nothing to enable. */
+void
+ml_enable_monitor(void)
+{
+}
+#endif /* !XNU_MONITOR */

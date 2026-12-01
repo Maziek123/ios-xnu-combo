@@ -1120,7 +1120,10 @@ oslogioctl(__unused dev_t dev, u_long com, caddr_t data, __unused int flag, __un
 		}
 		break;
 	case LOGFLUSHED:
-		has_more = __firehose_merge_updates(*(firehose_push_reply_t *)(data));
+		/* OP2 ios15: lib/libfirehose_kernel.a is xnu-4903's, whose __firehose_merge_updates returns void (8020's
+		 * returns "more to read"). Always wake logd (it re-checks) until the library is rebuilt from libdispatch-1325. */
+		__firehose_merge_updates(*(firehose_push_reply_t *)(data));
+		has_more = true;
 		bsd_log_lock_safe();
 		os_log_wakeup = has_more;
 		if (os_log_wakeup) {

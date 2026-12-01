@@ -100,12 +100,12 @@ ifeq ($(VERBOSE),YES)
 	_v =
 	_vstdout =
 	_vstderr =
-	XCRUN = /usr/bin/xcrun -verbose
+	XCRUN ?= xcrun -verbose
 else
 	_v = @
 	_vstdout = > /dev/null
 	_vstderr = 2&> /dev/null
-	XCRUN = /usr/bin/xcrun
+	XCRUN ?= xcrun
 endif
 
 VERBOSE_GENERATED_MAKE_FRAGMENTS = NO

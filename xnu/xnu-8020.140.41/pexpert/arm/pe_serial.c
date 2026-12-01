@@ -743,6 +743,123 @@ SECURITY_READ_ONLY_LATE(static struct pe_serial_functions) vmapple_uart_serial_f
 
 #endif /* VMAPPLE_UART */
 
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+/*
+ * OnePlus 2: ramoops persistent console (ported from the iOS 12 kernel).
+ * The kernel log goes into the console zone TWRP's ramoops keeps across a
+ * reboot (ADT node op2-fbcon: reg = { phys, size }); read it from recovery
+ * as /sys/fs/pstore/console-ramoops. Same layout as Linux's
+ * persistent_ram_buffer: { sig, start, size, data[] }.
+ */
+struct op2_ramoops_buffer {
+	uint32_t sig;
+	uint32_t start;
+	uint32_t size;
+	char data[];
+};
+static volatile struct op2_ramoops_buffer *g_ramoops_buf = NULL;
+
+/* AP scratch pointer (B17): the console ring never touches bytes past
+ * header + OP2_RAMOOPS_CAPACITY. The AP mirrors its progress crumbs
+ * here (device mapping = uncached = DRAM-visible without cleaning),
+ * so a wedge that kills cpu0 before it can report is still readable
+ * from recovery via the ramoops pull. */
+volatile uint64_t *op2_ramoops_scratch(void);
+volatile uint64_t *
+op2_ramoops_scratch(void)
+{
+	if (g_ramoops_buf == NULL) {
+		return NULL;
+	}
+	/* +260016: past header + ring, rounded to 8 (device memory
+	 * faults on under-aligned 8B accesses: B17 lesson). */
+	return (volatile uint64_t *)((vm_offset_t)g_ramoops_buf + 260016);
+}
+
+#define OP2_RAMOOPS_CAPACITY 260000
+
+/* bsd/dev/op2_usb.c: the console also streams over the USB CDC-ACM gadget once it is up */
+void (*op2_usb_putc_hook)(int c) = NULL;
+
+static void
+op2_ramoops_transmit_data(uint8_t c)
+{
+	if (op2_usb_putc_hook) {
+		op2_usb_putc_hook((int)c);
+	}
+	if (!g_ramoops_buf) {
+		return;
+	}
+	uint32_t start = g_ramoops_buf->start;
+	uint32_t sz = g_ramoops_buf->size;
+
+	if (start >= OP2_RAMOOPS_CAPACITY) {
+		start = 0;
+	}
+	g_ramoops_buf->data[start] = (char)c;
+	start++;
+	if (start >= OP2_RAMOOPS_CAPACITY) {
+		start = 0;
+	}
+	if (sz < OP2_RAMOOPS_CAPACITY) {
+		sz++;
+	}
+	g_ramoops_buf->start = start;
+	g_ramoops_buf->size = sz;
+	__asm__ volatile ("dmb oshst" ::: "memory");
+}
+
+/* AP console line (B18): lock-free char writes into the same ring.
+ * Races with cpu0's kprintf at worst interleave bytes; the AP's step
+ * tags remain readable from recovery even if both cores die. */
+void op2_ramoops_ap_write(const char *s);
+void
+op2_ramoops_ap_write(const char *s)
+{
+	if (g_ramoops_buf == NULL || s == NULL) {
+		return;
+	}
+	while (*s != '\0') {
+		op2_ramoops_transmit_data((uint8_t)*s);
+		s++;
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static unsigned int
+op2_ramoops_transmit_ready(void)
+{
+	return 1;
+}
+
+static unsigned int
+op2_ramoops_receive_ready(void)
+{
+	return 0;
+}
+
+static uint8_t
+op2_ramoops_receive_data(void)
+{
+	return 0;
+}
+
+static void
+op2_ramoops_init(void)
+{
+}
+
+static struct pe_serial_functions op2_ramoops_serial_functions =
+{
+	.init = op2_ramoops_init,
+	.transmit_ready = op2_ramoops_transmit_ready,
+	.transmit_data = op2_ramoops_transmit_data,
+	.receive_ready = op2_ramoops_receive_ready,
+	.receive_data = op2_ramoops_receive_data,
+	.device = SERIAL_UNKNOWN
+};
+#endif /* ARM64_BOARD_CONFIG_MSM8994 */
+
 /*****************************************************************************/
 
 static void
@@ -948,6 +1065,17 @@ serial_init(void)
 		register_serial_functions(&apple_serial_functions);
 	}
 #endif /* APPLE_UART */
+
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	/* As on iOS 12: the ramoops console when no other console was found. */
+	if (gPESF == NULL && SecureDTFindEntry("name", "op2-fbcon", &entryP) == kSuccess &&
+	    SecureDTGetProperty(entryP, "reg", (void const **)&reg_prop, &prop_size) == kSuccess && prop_size >= 16) {
+		g_ramoops_buf = (volatile struct op2_ramoops_buffer *)ml_io_map(*reg_prop, *(reg_prop + 1));
+		if (g_ramoops_buf) {
+			register_serial_functions(&op2_ramoops_serial_functions);
+		}
+	}
+#endif /* ARM64_BOARD_CONFIG_MSM8994 */
 
 	if (gPESF == NULL) {
 		return 0;

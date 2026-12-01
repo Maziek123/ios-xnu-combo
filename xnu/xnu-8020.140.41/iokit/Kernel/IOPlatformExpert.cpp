@@ -51,6 +51,9 @@
 #include <libkern/c++/OSContainers.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <libkern/crypto/sha1.h>
+#include <libkern/crypto/register_crypto.h> /* OP2 ios15: crypto_functions_t */
+/* OP2 ios15: declared in libkern/crypto/crypto_internal.h, which is not exported to IOKit */
+extern "C" crypto_functions_t g_crypto_funcs;
 #include <libkern/OSAtomic.h>
 
 #if defined(__arm64__)
@@ -2180,7 +2183,10 @@ IOPlatformExpertDevice::generatePlatformUUID( void )
 			OSData * data2;
 
 			data2 = OSDynamicCast( OSData, entry->getProperty( "chip-id" ));
-			if (data2 && data2->getLength() == 4) {
+			/* OP2 ios15: SHA1Init() goes through g_crypto_funcs, which corecrypto.kext registers on an iPhone. This
+			 * kernel has no crypto provider yet (lib/libcc_kext.a is only the compiler runtime): skip the hash, as
+			 * iOS 12 effectively did. OP2PlatformExpert publishes IOPlatformUUID itself (milestone I5). */
+			if (data2 && data2->getLength() == 4 && g_crypto_funcs != NULL) {
 				SHA1_CTX     context;
 				uint8_t      digest[SHA_DIGEST_LENGTH];
 				const uuid_t space = { 0xA6, 0xDD, 0x4C, 0xCB, 0xB5, 0xE8, 0x4A, 0xF5, 0xAC, 0xDD, 0xB6, 0xDC, 0x6A, 0x05, 0x42, 0xB8 };

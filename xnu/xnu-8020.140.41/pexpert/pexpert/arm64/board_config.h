@@ -72,6 +72,20 @@
 #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
 #endif  /* ARM64_BOARD_CONFIG_BCM2837 */
 
+#ifdef ARM64_BOARD_CONFIG_MSM8994
+#include <pexpert/arm64/MSM8994.h>
+
+#define ARM_BOARD_CLASS_MSM8994
+#define MAX_L2_CLINE                   6
+/* SMP: 4-core Little cluster (Cortex-A53 cores 0..3). Must cover every
+ * /cpus node in the ADT (ml_parse_cpu_topology asserts cpu_id < MAX_CPUS).
+ * Runs gate via `cpus=N`. */
+#define MAX_CPUS                       4
+#define MAX_CPU_CLUSTERS               1
+
+#define CORE_NCTRS                     6 /* as on iOS 12; KPC is not enabled for this target */
+#endif  /* ARM64_BOARD_CONFIG_MSM8994 */
+
 #ifdef ARM64_BOARD_CONFIG_VMAPPLE
 #include <pexpert/arm64/VMAPPLE.h>
 

@@ -252,6 +252,17 @@ void cpu_signal_handler(void);
 extern unsigned int gFastIPI;
 #endif /* defined(HAS_IPI) */
 
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+/* OnePlus 2: kernel profiler hook; the real one is in osfmk/arm64/op2_snapshot.c
+ * (not ported to this kernel yet). A normal definition replaces this at link time. */
+void op2_prof_sample(uint64_t pc, int kernel);
+void cpu_signal_handler(void);   /* GIC SGIs (declared above only with HAS_IPI) */
+__attribute__((weak)) void
+op2_prof_sample(__unused uint64_t pc, __unused int kernel)
+{
+}
+#endif /* ARM64_BOARD_CONFIG_MSM8994 */
+
 static arm_saved_state64_t *original_faulting_state = NULL;
 
 TUNABLE(bool, fp_exceptions_enabled, "-fp_exceptions", false);
@@ -1832,6 +1843,102 @@ sleh_irq(arm_saved_state_t *state)
 	int preemption_level = sleh_get_preemption_level();
 #endif
 
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	/*
+	 * OnePlus 2 (from the iOS 12 kernel): GICv2 acknowledge/EOI here, the
+	 * virtual timer goes straight to rtclock_intr(), SGIs to
+	 * cpu_signal_handler(), everything else to the registered handler
+	 * (OP2InterruptController) with the interrupt number as the source.
+	 */
+	if (op2_gic_cpu_base != 0) {
+		volatile uint32_t *gicc = (volatile uint32_t *)op2_gic_cpu_base;
+		uint32_t iar = gicc[0x000c / 4]; // GICC_IAR
+		bool is_aiar = false;
+		if ((iar & 0x3ff) == 1022) {
+			iar = gicc[0x0020 / 4]; // GICC_AIAR (Aliased IAR for Group 0 in NS view)
+			is_aiar = true;
+		}
+		uint32_t intid = iar & 0x3ff;
+
+		static int op2_irq_dbg = 0;
+		if (op2_irq_dbg++ < 20) {
+			kprintf("[sleh_irq: iar=0x%x intid=%u vtimer=%u aiar=%d]\n", iar, intid, op2_vtimer_intid, (int)is_aiar);
+		}
+
+		if (intid >= 1020 && intid <= 1023) {
+			return; // Spurious interrupt
+		}
+
+		if (intid == op2_vtimer_intid) {
+			sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
+			cdp->cpu_decrementer = -1; // Large
+			/* kernel profiler (op2_snapshot.c op2_prof_sample): where the CPU was when the timer fired */
+			op2_prof_sample(get_saved_state_pc(state), PSR64_IS_KERNEL(get_saved_state_cpsr(state)) ? 1 : 0);
+
+			static uint64_t op2_timer_ticks = 0;
+			op2_timer_ticks++;
+			if (op2_timer_ticks <= 10 || (op2_timer_ticks % 10000) == 0) {
+				kprintf("timer tick: %llu\n", (unsigned long long)op2_timer_ticks);
+			}
+
+			rtclock_intr(TRUE);
+
+			/*
+			 * If CNTV_TVAL is not re-armed to a positive value by rtclock_intr,
+			 * re-arm to fallback interval (10ms) so the level interrupt clears.
+			 */
+			int64_t tval = 0;
+			__asm__ volatile ("mrs %0, CNTV_TVAL_EL0" : "=r"(tval));
+			if ((int32_t)tval <= 0) {
+				uint32_t fallback = (uint32_t)(gPEClockFrequencyInfo.timebase_frequency_hz / 100);
+				if (fallback == 0) {
+					fallback = 192000;
+				}
+				__asm__ volatile ("msr CNTV_TVAL_EL0, %0" : : "r"((uint64_t)fallback));
+			}
+
+			sleh_interrupt_handler_epilogue();
+			if (is_aiar) {
+				gicc[0x0024 / 4] = iar; // GICC_AEOIR
+			} else {
+				gicc[0x0010 / 4] = iar; // GICC_EOIR
+			}
+		} else if (intid < 16) {
+			sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_IPI);
+			if (is_aiar) {
+				gicc[0x0024 / 4] = iar; // GICC_AEOIR
+			} else {
+				gicc[0x0010 / 4] = iar; // GICC_EOIR
+			}
+			__builtin_arm_isb(ISB_SY);
+			cpu_signal_handler();
+			sleh_interrupt_handler_epilogue();
+		} else {
+			sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+			if (cdp->interrupt_handler) {
+				cdp->interrupt_handler(cdp->interrupt_target,
+				    cdp->interrupt_refCon,
+				    cdp->interrupt_nub,
+				    (int)intid);
+			}
+			sleh_interrupt_handler_epilogue();
+			if (is_aiar) {
+				gicc[0x0024 / 4] = iar; // GICC_AEOIR
+			} else {
+				gicc[0x0010 / 4] = iar; // GICC_EOIR
+			}
+		}
+
+		/* We use interrupt timing as an entropy source. */
+		entropy_collect();
+#if MACH_ASSERT
+		if (preemption_level != sleh_get_preemption_level()) {
+			panic("irq handler intid %u changed preemption level from %d to %d", intid, preemption_level, sleh_get_preemption_level());
+		}
+#endif
+		return;
+	}
+#endif /* ARM64_BOARD_CONFIG_MSM8994 */
 
 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
 

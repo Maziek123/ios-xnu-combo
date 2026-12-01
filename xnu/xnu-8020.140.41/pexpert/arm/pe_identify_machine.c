@@ -209,6 +209,95 @@ extern void     t8002_set_decrementer(uint32_t);
 static struct tbd_ops    t8002_funcs = {&fleh_fiq_t8002, &t8002_get_decrementer, &t8002_set_decrementer};
 #endif /* defined(ARM_BOARD_CLASS_T8002) */
 
+#if defined(ARM_BOARD_CLASS_MSM8994)
+/*
+ * OnePlus 2 (ported from the iOS 12 kernel): GICv2 + ARM generic virtual
+ * timer, the op2_deadline software watchdog, and early maps of the
+ * restart-reason IMEM, PS_HOLD and the watchdog for msm8994_panic_reset().
+ */
+vm_offset_t op2_gic_dist_base = 0;
+vm_offset_t op2_gic_cpu_base = 0;
+uint32_t    op2_vtimer_intid = 20;
+volatile uint32_t *op2_imem_reg = NULL;
+volatile uint32_t *op2_ps_hold_reg = NULL;
+volatile uint32_t *op2_wdt_reg = NULL;
+
+static uint64_t op2_start_cycles = 0;
+static uint32_t op2_deadline_sec = 0;
+static boolean_t op2_deadline_parsed = FALSE;
+
+/*
+ * Dumps printed before the deadline panic. The real ones come with the
+ * parts that own the data (exit/spawn rings, eMMC, framebuffer, CPUs); until
+ * those parts are ported to this kernel, these empty weak versions stand in
+ * (a normal definition elsewhere replaces them at link time).
+ */
+void op2_dump_exit_ring(void);
+void op2_dump_spawn_ring(void);
+void op2_emmc_dump_stats(void);
+void op2_fb_dump_stats(void);
+void op2_cpu_dump_status(void);
+__attribute__((weak)) void op2_dump_exit_ring(void) { }
+__attribute__((weak)) void op2_dump_spawn_ring(void) { }
+__attribute__((weak)) void op2_emmc_dump_stats(void) { }
+__attribute__((weak)) void op2_fb_dump_stats(void) { }
+__attribute__((weak)) void op2_cpu_dump_status(void) { }
+
+void
+op2_vtimer_set_decrementer(uint32_t dec_value)
+{
+	__asm__ volatile ("msr CNTV_TVAL_EL0, %0" : : "r"((uint64_t)dec_value));
+
+	if (!op2_deadline_parsed) {
+		op2_deadline_parsed = TRUE;
+		PE_parse_boot_argn("op2_deadline", &op2_deadline_sec, sizeof(op2_deadline_sec));
+		if (op2_deadline_sec > 0) {
+			__asm__ volatile ("mrs %0, CNTVCT_EL0" : "=r"(op2_start_cycles));
+			kprintf("OP2: software timer deadline armed for %u seconds (start_cycle=0x%llx)\n",
+			    op2_deadline_sec, op2_start_cycles);
+		}
+	}
+	uint64_t tpidr = 0;
+	__asm__ volatile ("mrs %0, TPIDR_EL1" : "=r"(tpidr));
+	/* TPIDR 0 on a not-yet-attached AP: cpu_number() would deref NULL
+	 * (B19 lesson). Only cpu0 ever has a zero cpu number anyway. */
+	if (op2_deadline_sec > 0 && tpidr != 0 && cpu_number() == 0) {
+		uint64_t now, freq;
+		__asm__ volatile ("mrs %0, CNTVCT_EL0" : "=r"(now));
+		__asm__ volatile ("mrs %0, CNTFRQ_EL0" : "=r"(freq));
+		if (now > op2_start_cycles && (now - op2_start_cycles) > (freq * (uint64_t)op2_deadline_sec)) {
+			op2_dump_exit_ring();
+			op2_dump_spawn_ring();
+			op2_emmc_dump_stats();
+			op2_fb_dump_stats();
+			op2_cpu_dump_status();
+			panic("OP2: software timer deadline exceeded (%u s); resetting\n", op2_deadline_sec);
+		}
+	}
+}
+
+uint32_t
+op2_vtimer_get_decrementer(void)
+{
+	uint64_t val;
+	__asm__ volatile ("mrs %0, CNTV_TVAL_EL0" : "=r"(val));
+	return (uint32_t)val;
+}
+
+void
+op2_vtimer_enable(void)
+{
+	uint64_t cntv_ctl = 1; /* ENABLE = 1, IMASK = 0 */
+	__asm__ volatile ("msr CNTV_CTL_EL0, %0" : : "r"(cntv_ctl));
+}
+
+static struct tbd_ops msm8994_funcs = {
+	.tbd_fiq_handler     = NULL,
+	.tbd_get_decrementer = &op2_vtimer_get_decrementer,
+	.tbd_set_decrementer = &op2_vtimer_set_decrementer,
+};
+#endif /* defined(ARM_BOARD_CLASS_MSM8994) */
+
 vm_offset_t     gPicBase;
 vm_offset_t     gTimerBase;
 vm_offset_t     gSocPhys;
@@ -541,6 +630,74 @@ pe_arm_map_interrupt_controller(void)
 		return 0;
 	}
 
+#if defined(ARM_BOARD_CLASS_MSM8994)
+	/* First, check for standard ADT /arm-io/gic */
+	if (SecureDTLookupEntry(NULL, "/arm-io/gic", &entryP) == kSuccess) {
+		uint64_t const *reg64 = NULL;
+		uint32_t const *vtimer_prop = NULL;
+		unsigned int vtimer_size = 0;
+
+		kprintf("pe_arm_map_interrupt_controller: found /arm-io/gic\n");
+		if (SecureDTGetProperty(entryP, "reg", (void const **)&reg64, &prop_size) == kSuccess && prop_size >= 4 * sizeof(uint64_t)) {
+			vm_offset_t gicd_phys = soc_phys + (vm_offset_t)reg64[0];
+			vm_size_t   gicd_size = (vm_size_t)reg64[1];
+			vm_offset_t gicc_phys = soc_phys + (vm_offset_t)reg64[2];
+			vm_size_t   gicc_size = (vm_size_t)reg64[3];
+
+			uint32_t vtimer_intid = 0;
+			if (SecureDTGetProperty(entryP, "virtual-timer-intid", (void const **)&vtimer_prop, &vtimer_size) == kSuccess && vtimer_size == sizeof(uint32_t)) {
+				vtimer_intid = *vtimer_prop;
+			}
+
+			kprintf("GICv2 [ADT]: GICD PA=0x%lx (sz=0x%lx), GICC PA=0x%lx (sz=0x%lx), vtimer_intid=%u\n",
+			    (unsigned long)gicd_phys, (unsigned long)gicd_size,
+			    (unsigned long)gicc_phys, (unsigned long)gicc_size,
+			    vtimer_intid);
+
+			op2_vtimer_intid = vtimer_intid;
+			op2_gic_dist_base = ml_io_map(gicd_phys, gicd_size);
+			op2_gic_cpu_base  = ml_io_map(gicc_phys, gicc_size);
+			kprintf("GICv2 [ADT]: Mapped GICD VA=0x%lx, GICC VA=0x%lx, vtimer_intid=%u\n",
+			    (unsigned long)op2_gic_dist_base, (unsigned long)op2_gic_cpu_base, op2_vtimer_intid);
+
+			if (op2_gic_dist_base != 0) {
+				volatile uint32_t *gicd = (volatile uint32_t *)op2_gic_dist_base;
+				uint32_t gicd_ctlr  = gicd[0];           /* 0x000: GICD_CTLR */
+				uint32_t gicd_typer = gicd[1];           /* 0x004: GICD_TYPER */
+				uint32_t gicd_iidr  = gicd[2];           /* 0x008: GICD_IIDR */
+				uint32_t it_lines   = (gicd_typer & 0x1f);
+				uint32_t max_irqs   = 32 * (it_lines + 1);
+				uint32_t cpu_count  = ((gicd_typer >> 5) & 0x7) + 1;
+
+				kprintf("GICv2 [INIT]: GICD_CTLR=0x%08x, GICD_TYPER=0x%08x (max_irqs=%u, cpus=%u), GICD_IIDR=0x%08x\n",
+				    gicd_ctlr, gicd_typer, max_irqs, cpu_count, gicd_iidr);
+			}
+
+			if (op2_gic_cpu_base != 0) {
+				volatile uint32_t *gicc = (volatile uint32_t *)op2_gic_cpu_base;
+				uint32_t gicc_ctlr = gicc[0];             /* 0x000: GICC_CTLR */
+				uint32_t gicc_pmr  = gicc[1];             /* 0x004: GICC_PMR */
+				uint32_t gicc_iidr = gicc[0x0fc / 4];     /* 0x0fc: GICC_IIDR */
+				kprintf("GICv2 [INIT]: GICC_CTLR=0x%08x, GICC_PMR=0x%08x, GICC_IIDR=0x%08x\n",
+				    gicc_ctlr, gicc_pmr, gicc_iidr);
+			}
+
+			DTEntry uart_entry;
+			if (SecureDTFindEntry("name", "uart0", &uart_entry) != kSuccess) {
+				op2_imem_reg = (volatile uint32_t *)ml_io_map(0xfe87f000, 0x1000);
+				op2_ps_hold_reg = (volatile uint32_t *)ml_io_map(0xfc4ab000, 0x1000);
+				op2_wdt_reg = (volatile uint32_t *)ml_io_map(0xf9017000, 0x1000);
+				kprintf("OP2: early mapped IMEM=0x%lx, PS_HOLD=0x%lx, WDT=0x%lx\n",
+				    (unsigned long)(uintptr_t)op2_imem_reg,
+				    (unsigned long)(uintptr_t)op2_ps_hold_reg,
+				    (unsigned long)(uintptr_t)op2_wdt_reg);
+			}
+
+			return 1;
+		}
+	}
+#endif /* defined(ARM_BOARD_CLASS_MSM8994) */
+
 	if (SecureDTFindEntry("interrupt-controller", "master", &entryP) == kSuccess) {
 		kprintf("pe_arm_map_interrupt_controller: found interrupt-controller\n");
 		SecureDTGetProperty(entryP, "reg", (void const **)&reg_prop, &prop_size);
@@ -616,6 +773,51 @@ pe_arm_init_timer(void *args)
 		tbd_funcs = &t8002_funcs;
 	} else
 #endif /* ARM_BOARD_CLASS_T8002 */
+#if defined(ARM_BOARD_CLASS_MSM8994)
+	if (!strcmp(gPESoCDeviceType, "op2-io") || !strcmp(gPESoCDeviceType, "msm8994-io")) {
+		if (op2_gic_dist_base && op2_gic_cpu_base) {
+			volatile uint32_t *gicd = (volatile uint32_t *)op2_gic_dist_base;
+			volatile uint32_t *gicc = (volatile uint32_t *)op2_gic_cpu_base;
+
+			/* Ensure vtimer is Group 1 (non-secure) */
+			gicd[0x0080 / 4] |= (1U << op2_vtimer_intid);
+
+			/* Set priority to 0x80 */
+			volatile uint8_t *priority = (volatile uint8_t *)(op2_gic_dist_base + 0x0400);
+			priority[op2_vtimer_intid] = 0x80;
+
+			/* Enable vtimer interrupt in GIC distributor */
+			gicd[0x0100 / 4] = (1U << op2_vtimer_intid);
+
+			/* Enable distributor Group 0 and Group 1 */
+			gicd[0x0000 / 4] |= 3;
+
+			/* Configure CPU interface */
+			gicc[0x0004 / 4] = 0xf0; /* PMR: unmask priority 0x80 */
+			gicc[0x0008 / 4] = 0;    /* BPR: binary point 0 */
+			gicc[0x0000 / 4] = 0xf;  /* CTLR: EnableGrp0, EnableGrp1, AckCtl, FIQEn */
+
+			/* Arm and enable CNTV */
+			uint32_t init_tick = (uint32_t)(gPEClockFrequencyInfo.timebase_frequency_hz / 100); /* 10ms */
+			if (init_tick == 0) {
+				init_tick = 192000;
+			}
+			op2_vtimer_set_decrementer(init_tick);
+			op2_vtimer_enable();
+
+			uint64_t cntv_ctl_rb = 0, cntv_tval_rb = 0, cntvct_rb = 0;
+			__asm__ volatile ("mrs %0, CNTV_CTL_EL0" : "=r"(cntv_ctl_rb));
+			__asm__ volatile ("mrs %0, CNTV_TVAL_EL0" : "=r"(cntv_tval_rb));
+			__asm__ volatile ("mrs %0, CNTVCT_EL0" : "=r"(cntvct_rb));
+
+			kprintf("GICv2 [TIMER]: Configured vtimer_intid=%u, enabled CNTV (init_tick=%u, ctl=0x%llx, tval=%lld, ct=%llu)\n",
+			    op2_vtimer_intid, init_tick, (unsigned long long)cntv_ctl_rb, (long long)cntv_tval_rb, (unsigned long long)cntvct_rb);
+			kprintf("GICv2 [TIMER]: GICD_ISENABLER0=0x%08x, GICD_ISPENDR0=0x%08x, GICC_CTLR=0x%08x, GICC_PMR=0x%08x\n",
+			    gicd[0x0100 / 4], gicd[0x0200 / 4], gicc[0x0000 / 4], gicc[0x0004 / 4]);
+		}
+		tbd_funcs = &msm8994_funcs;
+	} else
+#endif /* ARM_BOARD_CLASS_MSM8994 */
 #if defined(__arm64__)
 	tbd_funcs = &empty_funcs;
 #else

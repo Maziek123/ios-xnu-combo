@@ -253,7 +253,7 @@
 
 #define DFSR_WRITE     0x00000800 /* write data abort fault */
 
-#if defined (ARMA7) || defined (APPLE_ARM64_ARCH_FAMILY) || defined (BCM2837)
+#if defined (ARMA7) || defined (APPLE_ARM64_ARCH_FAMILY) || defined (BCM2837) || defined (MSM8994)
 
 #define TEST_FSR_VMFAULT(status) \
 	(((status) == FSR_PFAULT)     \
@@ -361,7 +361,7 @@
 /* D-Cache, 160KB for Firestorm, 8-way. 64KB for Icestorm, 6-way. */
 #define MMU_CLINE   6                      /* cache line size is 1<<MMU_CLINE (64) */
 
-#elif defined (BCM2837) /* Raspberry Pi 3 */
+#elif defined (BCM2837) || defined (MSM8994) /* Raspberry Pi 3, OnePlus 2 */
 
 /* I-Cache. We don't have detailed spec so we just follow the ARM technical reference. */
 #define MMU_I_CLINE 6
