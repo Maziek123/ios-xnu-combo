@@ -332,7 +332,7 @@ IOBufferMemoryDescriptor::initWithPhysicalMask(
 			    KMA_GUARD_LAST | KMA_ZERO);
 
 			if (((uint32_t) alignment) != alignment) {
-				return NULL;
+				return false; /* OP2 ios15: was NULL (bool function); Apple clang 13 rejects it too */
 			}
 			if (kheap == KHEAP_DATA_BUFFERS) {
 				kma_flags = (kma_flags_t) (kma_flags | KMA_DATA);

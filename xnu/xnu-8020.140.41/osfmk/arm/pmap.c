@@ -355,6 +355,14 @@ extern void *pmap_stacks_end;
 
 #endif /* !XNU_MONITOR */
 
+/* OP2 ios15: the open-source 8020 pmap.c uses these before (or without) a declaration; the PPL parts that
+ * declared them were left out of the release. */
+MARK_AS_PMAP_TEXT static void pmap_phys_write_disable(vm_address_t va);
+#ifdef PVH_FLAG_IOMMU
+/* only used in panic messages: print the PTE pointer (no Apple IOMMU on MSM8994, the path never runs) */
+#define ptep_get_iommu(ptep) ((const void *)pvh_strip_ptep(ptep))
+#endif
+
 
 /* Virtual memory region for early allocation */
 #if     (__ARM_VMSA__ == 7)
@@ -11597,7 +11605,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
 #if XNU_MONITOR
 	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
 #else
-	pmap_ppl_lockdown_pages(kva, size, 0, ppl_writable);
+	/* OP2 ios15: pmap_ppl_lockdown_pages is not in the open-source 8020; this inline has no caller */
+	(void)kva; (void)size; (void)ppl_writable;
 #endif
 }
 
@@ -11607,7 +11616,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
 #if XNU_MONITOR
 	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
 #else
-	pmap_ppl_unlockdown_pages(kva, size, 0, ppl_writable);
+	/* OP2 ios15: pmap_ppl_unlockdown_pages is not in the open-source 8020; this inline has no caller */
+	(void)kva; (void)size; (void)ppl_writable;
 #endif
 }
 
@@ -13356,3 +13366,32 @@ pmap_test_text_corruption_internal(pmap_paddr_t pa)
 }
 
 #endif /* DEVELOPMENT || DEBUG */
+
+/*
+ * OP2 ios15: definitions the open-source xnu-8020 release leaves out (they live in Apple's PPL/PMAP_CS sources).
+ */
+#if SCHED_PREEMPTION_DISABLE_DEBUG && (DEBUG || DEVELOPMENT)
+/* pmap.h declares this out of line for this config; Apple's version adds preemption-disable debugging on top of
+ * the same check, which pmap.h provides inline as _pmap_pending_preemption_real(). */
+#undef pmap_pending_preemption
+bool
+pmap_pending_preemption(void)
+{
+	return _pmap_pending_preemption_real();
+}
+#endif
+
+#if !PMAP_CS
+/* Code-signing monitor off (as on x86_64, whose stubs these copy): nothing to allow or prepare. */
+kern_return_t
+pmap_cs_allow_invalid(__unused pmap_t pmap)
+{
+	return KERN_SUCCESS;
+}
+
+kern_return_t
+pmap_cs_fork_prepare(__unused pmap_t old_pmap, __unused pmap_t new_pmap)
+{
+	return KERN_SUCCESS;
+}
+#endif /* !PMAP_CS */
