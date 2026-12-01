@@ -51,7 +51,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$mode" == "show-sdk-path" ]]; then
-    if [[ "$sdk_choice" =~ [iI]phone ]]; then
+    if [[ "$sdk_choice" =~ [iI][pP]hone ]]; then
         echo "$IPHONEOS_SDK"
     else
         echo "$MACOSX_SDK"
@@ -60,7 +60,7 @@ if [[ "$mode" == "show-sdk-path" ]]; then
 fi
 
 if [[ "$mode" == "show-sdk-platform-path" ]]; then
-    if [[ "$sdk_choice" =~ [iI]phone ]]; then
+    if [[ "$sdk_choice" =~ [iI][pP]hone ]]; then
         echo "$IPHONEOS_PLATFORM"
     else
         echo "$MACOSX_PLATFORM"
@@ -69,7 +69,7 @@ if [[ "$mode" == "show-sdk-platform-path" ]]; then
 fi
 
 if [[ "$mode" == "show-sdk-version" ]]; then
-    if [[ "$sdk_choice" =~ [iI]phone ]]; then
+    if [[ "$sdk_choice" =~ [iI][pP]hone ]]; then
         echo "12.4"
     else
         echo "10.14"
@@ -78,6 +78,28 @@ if [[ "$mode" == "show-sdk-version" ]]; then
 fi
 
 if [[ "$mode" == "find" ]]; then
+    # Branch ios15 (tools/build-ios15.sh): XNU_GEN_TOOLCHAIN gives iig/mig/migcom (their output must match xnu-8020's
+    # IORPC and MIG runtime), XNU_TOOLCHAIN everything else; both are Xcode 13.4.1 there. Unset = Xcode 10.3 only.
+    if [[ -n "${XNU_GEN_TOOLCHAIN:-}" ]]; then
+        case "$find_tool" in
+            iig|mig|migcom)
+                for d in "${XNU_GEN_TOOLCHAIN}/usr/bin" "${XNU_GEN_TOOLCHAIN}/usr/libexec"; do
+                    if [[ -x "${d}/${find_tool}" ]]; then
+                        echo "${d}/${find_tool}"
+                        exit 0
+                    fi
+                done
+                ;;
+        esac
+    fi
+    if [[ -n "${XNU_TOOLCHAIN:-}" ]]; then
+        for d in "${XNU_TOOLCHAIN}/usr/bin" "${XNU_TOOLCHAIN}/usr/libexec"; do
+            if [[ -x "${d}/${find_tool}" ]]; then
+                echo "${d}/${find_tool}"
+                exit 0
+            fi
+        done
+    fi
     case "$find_tool" in
         migcom)
             echo "${TOOLCHAIN_LIBEXEC}/migcom"
