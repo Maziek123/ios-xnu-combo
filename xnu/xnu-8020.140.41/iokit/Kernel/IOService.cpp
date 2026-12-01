@@ -5076,6 +5076,13 @@ IOService::setRootMedia(IOService * root)
 	bool unhide;
 
 	ioblockstoragedriverClass = OSMetaClass::getMetaClassWithName(gIOBlockStorageDriverKey);
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	/* OP2: IOBlockStorageDriver comes from IOStorageFamily.kext, which this kernel does not load; the root is a
+	 * memory device (md0) or, later, a BSD block device (op2_emmc). No block-storage root media to mark. */
+	if (ioblockstoragedriverClass == NULL) {
+		return;
+	}
+#endif
 	assert(ioblockstoragedriverClass);
 
 	while (root) {
