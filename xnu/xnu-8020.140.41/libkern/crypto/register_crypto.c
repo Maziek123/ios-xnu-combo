@@ -44,3 +44,18 @@ register_crypto_functions(const crypto_functions_t funcs)
 
 	return 0;
 }
+
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+/* OP2: a crypto wrapper was called while no provider (corecrypto.kext) is registered; log the first 32 */
+void op2_no_crypto(const char *what);
+extern void kprintf(const char *fmt, ...) __printflike(1, 2);
+void
+op2_no_crypto(const char *what)
+{
+	static int count;
+	if (count < 32) {
+		count++;
+		kprintf("OP2 crypto: no provider registered, %s skipped (%d)\n", what, count);
+	}
+}
+#endif

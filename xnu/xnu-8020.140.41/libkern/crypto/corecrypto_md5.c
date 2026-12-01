@@ -3,6 +3,20 @@
 #include <kern/debug.h>
 #include <corecrypto/ccdigest.h>
 
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+/*
+ * OP2: no corecrypto.kext loads on MSM8994, so g_crypto_funcs stays NULL (main's xnu-4903 port did the same with a
+ * NULL check per function). Without a provider these calls log (op2_no_crypto, register_crypto.c) and fail
+ * instead of jumping through NULL. A real provider is still needed before iOS userland (code signing).
+ */
+extern void op2_no_crypto(const char *what);
+#define OP2_NO_CRYPTO(...) do { if (__improbable(g_crypto_funcs == NULL)) { op2_no_crypto(__func__); return __VA_ARGS__; } } while (0)
+#define OP2_NO_CRYPTO_ZERO(buf, len, ...) do { if (__improbable(g_crypto_funcs == NULL)) { op2_no_crypto(__func__); bzero((buf), (len)); return __VA_ARGS__; } } while (0)
+#else
+#define OP2_NO_CRYPTO(...) do { } while (0)
+#define OP2_NO_CRYPTO_ZERO(buf, len, ...) do { } while (0)
+#endif
+
 static uint64_t
 getCount(MD5_CTX *ctx)
 {
@@ -40,6 +54,7 @@ MD5ToDi(const struct ccdigest_info *di, MD5_CTX *md5_ctx, struct ccdigest_ctx *d
 void
 MD5Init(MD5_CTX *ctx)
 {
+	OP2_NO_CRYPTO();
 	const struct ccdigest_info *di = g_crypto_funcs->ccmd5_di;
 	ccdigest_di_decl(di, di_ctx);
 
@@ -51,6 +66,7 @@ MD5Init(MD5_CTX *ctx)
 void
 MD5Update(MD5_CTX *ctx, const void *data, unsigned int len)
 {
+	OP2_NO_CRYPTO();
 	const struct ccdigest_info *di = g_crypto_funcs->ccmd5_di;
 	ccdigest_di_decl(di, di_ctx);
 
@@ -62,6 +78,7 @@ MD5Update(MD5_CTX *ctx, const void *data, unsigned int len)
 void
 MD5Final(unsigned char digest[MD5_DIGEST_LENGTH], MD5_CTX *ctx)
 {
+	OP2_NO_CRYPTO_ZERO(digest, MD5_DIGEST_LENGTH);
 	const struct ccdigest_info *di = g_crypto_funcs->ccmd5_di;
 	ccdigest_di_decl(di, di_ctx);
 

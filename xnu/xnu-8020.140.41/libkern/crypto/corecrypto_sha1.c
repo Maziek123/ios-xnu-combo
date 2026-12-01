@@ -3,6 +3,20 @@
 #include <kern/debug.h>
 #include <corecrypto/ccdigest.h>
 
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+/*
+ * OP2: no corecrypto.kext loads on MSM8994, so g_crypto_funcs stays NULL (main's xnu-4903 port did the same with a
+ * NULL check per function). Without a provider these calls log (op2_no_crypto, register_crypto.c) and fail
+ * instead of jumping through NULL. A real provider is still needed before iOS userland (code signing).
+ */
+extern void op2_no_crypto(const char *what);
+#define OP2_NO_CRYPTO(...) do { if (__improbable(g_crypto_funcs == NULL)) { op2_no_crypto(__func__); return __VA_ARGS__; } } while (0)
+#define OP2_NO_CRYPTO_ZERO(buf, len, ...) do { if (__improbable(g_crypto_funcs == NULL)) { op2_no_crypto(__func__); bzero((buf), (len)); return __VA_ARGS__; } } while (0)
+#else
+#define OP2_NO_CRYPTO(...) do { } while (0)
+#define OP2_NO_CRYPTO_ZERO(buf, len, ...) do { } while (0)
+#endif
+
 
 static uint64_t
 getCount(SHA1_CTX *ctx)
@@ -40,6 +54,7 @@ SHA1ToDi(const struct ccdigest_info *di, SHA1_CTX *sha1_ctx, struct ccdigest_ctx
 void
 SHA1Init(SHA1_CTX *ctx)
 {
+	OP2_NO_CRYPTO();
 	const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
 	ccdigest_di_decl(di, di_ctx);
 
@@ -51,6 +66,7 @@ SHA1Init(SHA1_CTX *ctx)
 void
 SHA1Update(SHA1_CTX *ctx, const void *data, size_t len)
 {
+	OP2_NO_CRYPTO();
 	const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
 	ccdigest_di_decl(di, di_ctx);
 
@@ -62,6 +78,7 @@ SHA1Update(SHA1_CTX *ctx, const void *data, size_t len)
 void
 SHA1Final(void *digest, SHA1_CTX *ctx)
 {
+	OP2_NO_CRYPTO_ZERO(digest, 20);
 	const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
 	ccdigest_di_decl(di, di_ctx);
 

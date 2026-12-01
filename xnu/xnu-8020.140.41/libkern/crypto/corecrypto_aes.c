@@ -32,9 +32,24 @@
 #include <corecrypto/ccaes.h>
 #include <kern/debug.h>
 
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+/*
+ * OP2: no corecrypto.kext loads on MSM8994, so g_crypto_funcs stays NULL (main's xnu-4903 port did the same with a
+ * NULL check per function). Without a provider these calls log (op2_no_crypto, register_crypto.c) and fail
+ * instead of jumping through NULL. A real provider is still needed before iOS userland (code signing).
+ */
+extern void op2_no_crypto(const char *what);
+#define OP2_NO_CRYPTO(...) do { if (__improbable(g_crypto_funcs == NULL)) { op2_no_crypto(__func__); return __VA_ARGS__; } } while (0)
+#define OP2_NO_CRYPTO_ZERO(buf, len, ...) do { if (__improbable(g_crypto_funcs == NULL)) { op2_no_crypto(__func__); bzero((buf), (len)); return __VA_ARGS__; } } while (0)
+#else
+#define OP2_NO_CRYPTO(...) do { } while (0)
+#define OP2_NO_CRYPTO_ZERO(buf, len, ...) do { } while (0)
+#endif
+
 aes_rval
 aes_encrypt_key(const unsigned char *key, int key_len, aes_encrypt_ctx cx[1])
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_encrypt;
 
 	/* Make sure the context size for the mode fits in the one we have */
@@ -49,6 +64,7 @@ aes_rval
 aes_encrypt_cbc(const unsigned char *in_blk, const unsigned char *in_iv, unsigned int num_blk,
     unsigned char *out_blk, aes_encrypt_ctx cx[1])
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_encrypt;
 	cccbc_iv_decl(cbc->block_size, ctx_iv);
 
@@ -72,6 +88,7 @@ aes_encrypt(const unsigned char *in_blk, unsigned char *out_blk, aes_encrypt_ctx
 aes_rval
 aes_decrypt_key(const unsigned char *key, int key_len, aes_decrypt_ctx cx[1])
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_decrypt;
 
 	/* Make sure the context size for the mode fits in the one we have */
@@ -86,6 +103,7 @@ aes_rval
 aes_decrypt_cbc(const unsigned char *in_blk, const unsigned char *in_iv, unsigned int num_blk,
     unsigned char *out_blk, aes_decrypt_ctx cx[1])
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_decrypt;
 	cccbc_iv_decl(cbc->block_size, ctx_iv);
 
@@ -134,6 +152,7 @@ aes_decrypt_key256(const unsigned char *key, aes_decrypt_ctx cx[1])
 aes_rval
 aes_encrypt_key_gcm(const unsigned char *key, int key_len, ccgcm_ctx *ctx)
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
 	if (!gcm) {
 		return aes_error;
@@ -145,6 +164,7 @@ aes_encrypt_key_gcm(const unsigned char *key, int key_len, ccgcm_ctx *ctx)
 aes_rval
 aes_encrypt_key_with_iv_gcm(const unsigned char *key, int key_len, const unsigned char *in_iv, ccgcm_ctx *ctx)
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
 	if (!gcm) {
 		return aes_error;
@@ -156,6 +176,7 @@ aes_encrypt_key_with_iv_gcm(const unsigned char *key, int key_len, const unsigne
 aes_rval
 aes_encrypt_set_iv_gcm(const unsigned char *in_iv, unsigned int len, ccgcm_ctx *ctx)
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
 	if (!gcm) {
 		return aes_error;
@@ -167,6 +188,7 @@ aes_encrypt_set_iv_gcm(const unsigned char *in_iv, unsigned int len, ccgcm_ctx *
 aes_rval
 aes_encrypt_reset_gcm(ccgcm_ctx *ctx)
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
 	if (!gcm) {
 		return aes_error;
@@ -178,6 +200,7 @@ aes_encrypt_reset_gcm(ccgcm_ctx *ctx)
 aes_rval
 aes_encrypt_inc_iv_gcm(unsigned char *out_iv, ccgcm_ctx *ctx)
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
 	if (!gcm) {
 		return aes_error;
@@ -189,6 +212,7 @@ aes_encrypt_inc_iv_gcm(unsigned char *out_iv, ccgcm_ctx *ctx)
 aes_rval
 aes_encrypt_aad_gcm(const unsigned char *aad, unsigned int aad_bytes, ccgcm_ctx *ctx)
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
 	if (!gcm) {
 		return aes_error;
@@ -201,6 +225,7 @@ aes_rval
 aes_encrypt_gcm(const unsigned char *in_blk, unsigned int num_bytes,
     unsigned char *out_blk, ccgcm_ctx *ctx)
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
 	if (!gcm) {
 		return aes_error;
@@ -212,6 +237,7 @@ aes_encrypt_gcm(const unsigned char *in_blk, unsigned int num_bytes,
 aes_rval
 aes_encrypt_finalize_gcm(unsigned char *tag, size_t tag_bytes, ccgcm_ctx *ctx)
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
 	if (!gcm) {
 		return aes_error;
@@ -228,6 +254,7 @@ aes_encrypt_finalize_gcm(unsigned char *tag, size_t tag_bytes, ccgcm_ctx *ctx)
 aes_rval
 aes_decrypt_key_gcm(const unsigned char *key, int key_len, ccgcm_ctx *ctx)
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
 	if (!gcm) {
 		return aes_error;
@@ -239,6 +266,7 @@ aes_decrypt_key_gcm(const unsigned char *key, int key_len, ccgcm_ctx *ctx)
 aes_rval
 aes_decrypt_key_with_iv_gcm(const unsigned char *key, int key_len, const unsigned char *in_iv, ccgcm_ctx *ctx)
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
 	if (!gcm) {
 		return aes_error;
@@ -250,6 +278,7 @@ aes_decrypt_key_with_iv_gcm(const unsigned char *key, int key_len, const unsigne
 aes_rval
 aes_decrypt_set_iv_gcm(const unsigned char *in_iv, size_t len, ccgcm_ctx *ctx)
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
 	if (!gcm) {
 		return aes_error;
@@ -266,6 +295,7 @@ aes_decrypt_set_iv_gcm(const unsigned char *in_iv, size_t len, ccgcm_ctx *ctx)
 aes_rval
 aes_decrypt_reset_gcm(ccgcm_ctx *ctx)
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
 	if (!gcm) {
 		return aes_error;
@@ -277,6 +307,7 @@ aes_decrypt_reset_gcm(ccgcm_ctx *ctx)
 aes_rval
 aes_decrypt_inc_iv_gcm(unsigned char *out_iv, ccgcm_ctx *ctx)
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
 	if (!gcm) {
 		return aes_error;
@@ -288,6 +319,7 @@ aes_decrypt_inc_iv_gcm(unsigned char *out_iv, ccgcm_ctx *ctx)
 aes_rval
 aes_decrypt_aad_gcm(const unsigned char *aad, unsigned int aad_bytes, ccgcm_ctx *ctx)
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
 	if (!gcm) {
 		return aes_error;
@@ -300,6 +332,7 @@ aes_rval
 aes_decrypt_gcm(const unsigned char *in_blk, unsigned int num_bytes,
     unsigned char *out_blk, ccgcm_ctx *ctx)
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
 	if (!gcm) {
 		return aes_error;
@@ -311,6 +344,7 @@ aes_decrypt_gcm(const unsigned char *in_blk, unsigned int num_bytes,
 aes_rval
 aes_decrypt_finalize_gcm(unsigned char *tag, size_t tag_bytes, ccgcm_ctx *ctx)
 {
+	OP2_NO_CRYPTO(aes_error);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
 	if (!gcm) {
 		return aes_error;
@@ -327,6 +361,7 @@ aes_decrypt_finalize_gcm(unsigned char *tag, size_t tag_bytes, ccgcm_ctx *ctx)
 size_t
 aes_encrypt_get_ctx_size_gcm(void)
 {
+	OP2_NO_CRYPTO(0);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
 	if (!gcm) {
 		return 0;
@@ -337,6 +372,7 @@ aes_encrypt_get_ctx_size_gcm(void)
 size_t
 aes_decrypt_get_ctx_size_gcm(void)
 {
+	OP2_NO_CRYPTO(0);
 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
 	if (!gcm) {
 		return 0;
