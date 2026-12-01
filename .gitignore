@@ -2,10 +2,15 @@
 /firmware/qca6174/
 /xnu/xnu-4903.270.47/iokit/Kernel/arm/op2_wifi_fw.h
 /xnu/xnu-4903.270.47/iokit/Kernel/arm/op2_wifi_net.h
+/xnu/xnu-8020.140.41/iokit/Kernel/arm/op2_wifi_fw.h
+/xnu/xnu-8020.140.41/iokit/Kernel/arm/op2_wifi_net.h
 # op2shell built into the kernel (tools/build-xnu.sh)
 /xnu/xnu-4903.270.47/bsd/kern/op2_shell_blob.h
 /xnu/xnu-4903.270.47/bsd/kern/op2_netd_blob.h
 /xnu/xnu-4903.270.47/bsd/kern/op2_gpu_blob.h
+/xnu/xnu-8020.140.41/bsd/kern/op2_shell_blob.h
+/xnu/xnu-8020.140.41/bsd/kern/op2_netd_blob.h
+/xnu/xnu-8020.140.41/bsd/kern/op2_gpu_blob.h
 # local only (2026-11-29): round logs and camera frames (network names, the phone's MAC), backups read from the phone
 /logs/
 /backup/
@@ -17,6 +22,7 @@
 /out/op2netd/
 /out/xnu-boot.img
 /xnu/xnu-4903.270.47/BUILD/
+/xnu/xnu-8020.140.41/BUILD/
 /userland/OP2Metal/build/
 /tools/camgrab/camgrab.app/
 # private: AI chat transcripts, session prompts (README "Repository layout")
