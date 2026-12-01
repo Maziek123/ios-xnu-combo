@@ -6,7 +6,7 @@ Identity: iPhone 6 Plus (iPhone7,1 / N56AP) matching iOS 12.5.7 userland.
 All MMIO addresses come from the OnePlus 2 live FDT and iomem dump.
 
 Usage:
-  python3 tools/mkadt.py OUT.adt [--dump] [--qemu]
+  python3 tools/mkadt.py OUT.adt [--dump] [--qemu] [--nvram]
 """
 import hashlib, os, struct, sys
 
@@ -88,7 +88,33 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False):
+def nvram_bank(size=0x2000, generation=1):
+    """An empty Apple NVRAM bank (CHRP, version 1), as iBoot passes it in /chosen nvram-proxy-data.
+    xnu-8020 (iokit/Kernel/IONVRAMCHRPHandler.cpp) needs it: without it IODTNVRAM::start() dereferences a NULL
+    _format in PE_init_iokit (first iOS 15 boot, 2026-12-01). Layout: 32-byte Apple header "nvram" (CHRP checksum,
+    adler32 over everything from the generation field on), then empty "common" and "system" partitions."""
+    def chrp(sig, name, length):
+        hdr = bytearray(struct.pack('<BBH12s', sig, 0, length // 16, name.encode()))
+        total = hdr[0] + sum(hdr[2:16])
+        while total > 0xff:
+            total = (total & 0xff) + (total >> 8)
+        hdr[1] = total
+        return bytes(hdr)
+    half = size // 2
+    img = bytearray(size)
+    img[0:16] = chrp(0x5a, 'nvram', 32)
+    struct.pack_into('<I', img, 20, generation)
+    img[32:48] = chrp(0x70, 'common', half - 32)
+    img[half:half + 16] = chrp(0x70, 'system', half)
+    lo, hi = 1, 0
+    for b in img[20:]:
+        lo = (lo + b) % 65521
+        hi = (hi + lo) % 65521
+    struct.pack_into('<I', img, 16, (hi << 16) | lo)
+    return bytes(img)
+
+
+def build(seed=None, qemu=False, nvram=False):
     if qemu:
         phys_base, mem_size = 0x40000000, 0x40000000  # 1 GiB DRAM in QEMU virt
     else:
@@ -121,7 +147,7 @@ def build(seed=None, qemu=False):
         ('effective-production-status-ap', u32(0)),
         ('certificate-security-mode', u32(1)),
         ('effective-security-mode-sep', u32(1)),
-    ], [
+    ] + ([('nvram-bank-size', u32(0x2000)), ('nvram-proxy-data', nvram_bank(0x2000))] if nvram else []), [
         node('memory-map', [ph()]),
         node('asmb', [ph(), ('lp-sip0', u64(0x6f)), ('lp-sip1', u32(1))])
     ])
@@ -264,14 +290,15 @@ def build(seed=None, qemu=False):
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
-        print(f"Usage: {sys.argv[0]} OUT.adt [--dump] [--qemu]", file=sys.stderr)
+        print(f"Usage: {sys.argv[0]} OUT.adt [--dump] [--qemu] [--nvram]", file=sys.stderr)
         sys.exit(1)
 
     out_file = sys.argv[1]
     is_qemu = '--qemu' in sys.argv
     do_dump = '--dump' in sys.argv
 
-    tree = build(qemu=is_qemu)
+    # --nvram: an empty NVRAM bank in /chosen for xnu-8020 (branch ios15); off for xnu-4903, which reads it too
+    tree = build(qemu=is_qemu, nvram='--nvram' in sys.argv)
     blob = adt.serialize(tree)
     with open(out_file, 'wb') as f:
         f.write(blob)

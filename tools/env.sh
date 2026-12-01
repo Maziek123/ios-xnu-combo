@@ -25,7 +25,7 @@ unset _op2_here
 XCODE_ROOT="${XCODE_ROOT:-$HOME/xcode-10.3/Xcode.app/Contents/Developer}"
 IPHONEOS_SDK="${IPHONEOS_SDK:-$XCODE_ROOT/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS12.4.sdk}"
 MACOSX_SDK="${MACOSX_SDK:-$XCODE_ROOT/Platforms/MacOSX.platform/Developer/SDKs/MacOSX10.14.sdk}"
-XNU_SRC="${XNU_SRC:-$REPO_ROOT/xnu/xnu-4903.270.47}"
+XNU_SRC="${XNU_SRC:-$REPO_ROOT/xnu/xnu-8020.140.41}"   # branch ios15: the iOS 15 kernel
 
 # Fail with a placement hint when the period toolchain is required but absent.
 op2_require_xcode() {

@@ -3,13 +3,16 @@
  *
  * Receives the FDT pointer from Little Kernel, locates the OP2XNU01 payload
  * in the ramdisk, maps segments into high-bank DRAM (0x10200000+),
- * lays down the Apple Device Tree and xnu-4903 boot_args, and transfers control.
+ * lays down the Apple Device Tree and xnu-8020 boot_args, and transfers control.
+ * (Branch ios15: the kernel is xnu-8020. Its boot_args differ from xnu-4903's only in
+ * the command line: 608 bytes instead of 256, which moves bootFlags and memSizeActual.)
  */
 #include <stdint.h>
 #include "fdt.h"
 #include "loader.h"
 
-#define BOOT_LINE_LENGTH	256
+#define BOOT_LINE_LENGTH	256	/* the payload's command line (tools/mkpayload.py) */
+#define XNU_BOOT_LINE_LENGTH	608	/* xnu-8020 pexpert/pexpert/arm64/boot.h (xnu-4903: 256) */
 #define PAGE_4K			0x1000UL
 
 void ramoops_puts(const char *s);
@@ -38,7 +41,7 @@ struct payload {
 	struct payload_seg segs[];
 };
 
-/* pexpert/pexpert/arm64/boot.h for xnu-4903 */
+/* pexpert/pexpert/arm64/boot.h for xnu-8020 */
 struct boot_video {
 	uint64_t v_baseAddr;
 	uint64_t v_display;
@@ -61,7 +64,7 @@ struct boot_args {
 	uint32_t _pad1;
 	uint64_t deviceTreeP;
 	uint32_t deviceTreeLength;
-	char CommandLine[BOOT_LINE_LENGTH];
+	char CommandLine[XNU_BOOT_LINE_LENGTH];
 	uint32_t _pad2;
 	uint64_t bootFlags;
 	uint64_t memSizeActual;
@@ -70,7 +73,8 @@ struct boot_args {
 _Static_assert(__builtin_offsetof(struct payload, segs) == 0x148, "payload header offset");
 _Static_assert(__builtin_offsetof(struct boot_args, Video) == 40, "boot_args Video offset");
 _Static_assert(__builtin_offsetof(struct boot_args, CommandLine) == 108, "boot_args CommandLine offset");
-_Static_assert(sizeof(struct boot_args) == 384, "boot_args size must match xnu-4903 (384 bytes)");
+_Static_assert(__builtin_offsetof(struct boot_args, bootFlags) == 720, "boot_args bootFlags offset (xnu-8020)");
+_Static_assert(sizeof(struct boot_args) == 736, "boot_args size must match xnu-8020 (736 bytes)");
 
 /* Copy in 8-byte words */
 static void copy64(uintptr_t dst, uintptr_t src, uint64_t n)
@@ -199,6 +203,7 @@ const char *loader_boot(uintptr_t fdt_addr)
 	ba->deviceTreeP = adt_pa - pa_of_va_base; /* VA when MMU is on */
 	ba->deviceTreeLength = (uint32_t)p->adt_size;
 
+	/* the rest of the kernel's 608-byte command line stays zero (zero64 above) */
 	for (int i = 0; i < BOOT_LINE_LENGTH; i++)
 		ba->CommandLine[i] = p->cmdline[i];
 
