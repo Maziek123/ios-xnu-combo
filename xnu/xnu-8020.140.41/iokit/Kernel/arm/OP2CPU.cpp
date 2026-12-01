@@ -401,15 +401,17 @@ OP2CPU::startAll(void *arg __unused, wait_result_t result __unused)
 	thread_terminate(current_thread());
 }
 
-extern "C" void
+extern "C" /* ios15: kprintf, not printf: called from the op2_deadline check with interrupts disabled, where
+ * xnu-8020 panics on console printf ("Console I/O from interrupt-disabled context"). */
+void
 op2_cpu_dump_status(void)
 {
-	printf("OP2 CPU STATUS: registered=%u\n",
+	kprintf("OP2 CPU STATUS: registered=%u\n",
 	    __atomic_load_n(&op2_cpus_registered, __ATOMIC_ACQUIRE));
 	for (uint32_t i = 0; i < OP2_MAX_CPUS; i++) {
 		OP2CPU *cpu = __atomic_load_n(&op2_cpus[i], __ATOMIC_ACQUIRE);
 		if (cpu != NULL) {
-			printf("OP2 CPU STATUS: cpu%u online=%u\n", i,
+			kprintf("OP2 CPU STATUS: cpu%u online=%u\n", i,
 			    __atomic_load_n(&op2_ap_online[i], __ATOMIC_ACQUIRE));
 		}
 	}

@@ -233,6 +233,7 @@ static boolean_t op2_deadline_parsed = FALSE;
  * (a normal definition elsewhere replaces them at link time).
  */
 void op2_dump_exit_ring(void);
+void op2_dump_all_threads(void);   /* osfmk/arm64/machine_routines.c */
 void op2_dump_spawn_ring(void);
 void op2_emmc_dump_stats(void);
 void op2_fb_dump_stats(void);
@@ -271,6 +272,7 @@ op2_vtimer_set_decrementer(uint32_t dec_value)
 			op2_emmc_dump_stats();
 			op2_fb_dump_stats();
 			op2_cpu_dump_status();
+			op2_dump_all_threads();
 			panic("OP2: software timer deadline exceeded (%u s); resetting\n", op2_deadline_sec);
 		}
 	}

@@ -3,7 +3,8 @@
  * Uses XNU's normal platform, power-domain and nub initialization.
  *
  * Branch ios15: carried over from main (xnu-4903) with the changes xnu-8020 needs:
- *  - no ml_init_max_cpus (8020 takes the CPU count from the device tree topology and cpus=);
+ *  - ml_init_max_cpus is ml_set_max_cpus in 8020 (still needed: kernel_bootstrap_thread waits for it in
+ *    ml_wait_max_cpus from kperf_init_early; deadline thread dump, 2026-12-01);
  *  - no op2_prng_bootstrap call (osfmk/prng/prng_random.c registers the PRNG on first read_random);
  *  - IOPlatformUUID hashed with the built-in SHA-256 (SHA1Init needs corecrypto.kext's g_crypto_funcs, absent);
  *  - OP2InterruptController not created until it is ported (handover item 2; timer IRQs do not need it).
@@ -22,13 +23,27 @@ extern "C" {
 #include <corecrypto/ccsha2.h>
 void msm8994_panic_reset(void);
 }
+#include <machine/machine_routines.h>   /* ml_set_max_cpus, ml_get_cpu_count */
 
 static int
 op2_pe_halt_restart(unsigned int type)
 {
-	(void)type;
-	msm8994_panic_reset();
-	return 0;
+	/*
+	 * ios15: xnu-8020's panic path calls PE_halt_restart with notifications (kPEPanicBegin, kPEPanicSync,
+	 * kPEPanicEnd, kPEPanicDiagnostics*) before it prints anything. Resetting on those cut every panic after
+	 * I/O Kit started down to the reset line (2026-12-01). Reset only when a restart or halt is asked for;
+	 * the panic path itself ends in msm8994_panic_reset (osfmk/kern/debug.c).
+	 */
+	switch (type) {
+	case kPEHaltCPU:
+	case kPERestartCPU:
+	case kPEPanicRestartCPU:
+	case kPEPanicRestartCPUNoCallouts:
+		msm8994_panic_reset();
+		return 0;
+	default:
+		return 0;
+	}
 }
 
 class OP2PlatformExpert : public IODTPlatformExpert {
@@ -120,6 +135,12 @@ bool
 OP2PlatformExpert::start(IOService *provider)
 {
 	IOLog("OP2: starting device-tree platform expert\n");
+	unsigned int ncpus = ml_get_cpu_count();
+	if (ncpus == 0) {
+		ncpus = 1;
+	}
+	IOLog("OP2: setting max cpus to %u\n", ncpus);
+	ml_set_max_cpus(ncpus);
 
 	if (!IODTPlatformExpert::start(provider)) {
 		IOLog("OP2: IODTPlatformExpert::start failed\n");

@@ -754,6 +754,53 @@ msm8994_panic_reset(void)
 	}
 	return;
 }
+
+/*
+ * OP2 ios15: print every kernel thread before the op2_deadline panic, so a boot that goes quiet shows where it waits.
+ * Runs on CPU 0 from the timer interrupt, without locks (best effort, like a panic log): the thread list is walked
+ * as it is, each stack walk stays inside that thread's own kernel stack and stops after 16 frames.
+ * Symbolise the addresses with: xcrun atos -o mach.development.msm8994.unstripped -arch arm64 -l 0xfffffff007004000
+ */
+extern queue_head_t threads;
+extern vm_offset_t kernel_stack_size;
+void op2_dump_all_threads(void);
+void
+op2_dump_all_threads(void)
+{
+	thread_t th;
+	unsigned int n = 0;
+
+	kprintf("OP2 THREADS: begin\n");
+	queue_iterate(&threads, th, thread_t, threads) {
+		char name[64] = "";     /* MAXTHREADNAMESIZE */
+		if (++n > 300) {
+			kprintf("OP2 THREADS: stopping after 300 threads\n");
+			break;
+		}
+		thread_get_thread_name(th, name);
+		kprintf("OP2 T%u tid=%llu %s state=0x%x wait=0x%llx cont=%p name=%s%s\n", n, th->thread_id,
+		    get_threadtask(th) == kernel_task ? "kernel" : "user", th->state, (unsigned long long)th->wait_event,
+		    th->continuation, name, th == current_thread() ? " (current: see the panic backtrace)" : "");
+		if (th == current_thread() || th->kernel_stack == 0) {
+			continue;   /* no saved kernel frame: running now, or blocked with a continuation */
+		}
+		vm_offset_t lo = th->kernel_stack, hi = th->kernel_stack + kernel_stack_size;
+		struct arm_kernel_saved_state *ss = &thread_get_kernel_state(th)->machine.ss;
+		uint64_t fp = ss->fp;
+		kprintf("    pc=0x%llx lr=0x%llx frames:", ss->pc, ss->lr);
+		for (int i = 0; i < 16 && fp >= lo && fp + 16 <= hi && (fp & 0x7) == 0; i++) {
+			uint64_t next_fp = ((uint64_t *)fp)[0];
+			uint64_t ret = ((uint64_t *)fp)[1];
+			kprintf(" 0x%llx", ret);
+			if (next_fp <= fp) {
+				break;
+			}
+			fp = next_fp;
+		}
+		kprintf("\n");
+	}
+	kprintf("OP2 THREADS: end, %u threads\n", n);
+}
 #endif /* ARM64_BOARD_CONFIG_MSM8994 */
 
 __attribute__((noreturn))
