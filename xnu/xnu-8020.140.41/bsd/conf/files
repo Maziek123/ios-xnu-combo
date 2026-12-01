@@ -420,6 +420,10 @@ bsd/security/audit/audit_worker.c		optional config_audit
 bsd/pthread/pthread_shims.c		standard
 bsd/pthread/pthread_priority.c		standard
 bsd/pthread/pthread_workqueue.c		standard
+# OP2 (MSM8994): built-in pthread provider, Apple libpthread-486.100.11 (op2_pthread_compat.h)
+bsd/pthread/op2_pthread_init.c		standard
+bsd/pthread/op2_pthread_support.c	standard
+bsd/pthread/op2_pthread_synch.c	standard
 
 bsd/kern/bsd_init.c			standard
 ./init_sysent.c				standard

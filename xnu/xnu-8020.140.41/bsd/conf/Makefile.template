@@ -44,6 +44,16 @@ CFLAGS+= -include meta_features.h -DDRIVER_PRIVATE \
         -Warray-bounds-pointer-arithmetic
 SFLAGS+= -include meta_features.h
 
+# OP2: the built-in pthread provider (bsd/pthread/op2_libpthread, Apple libpthread-486.100.11) sees its own headers
+# and the iOS TargetConditionals.h it carries.
+ifeq ($(CURRENT_MACHINE_CONFIG),MSM8994)
+OP2_PTHREAD_ROOT = $(SRCROOT)/bsd/pthread/op2_libpthread
+OP2_PTHREAD_INC = -I$(OP2_PTHREAD_ROOT) -I$(OP2_PTHREAD_ROOT)/private -I$(OP2_PTHREAD_ROOT)/include
+op2_pthread_init.o_INCFLAGS = $(OP2_PTHREAD_INC)
+op2_pthread_support.o_INCFLAGS = $(OP2_PTHREAD_INC)
+op2_pthread_synch.o_INCFLAGS = $(OP2_PTHREAD_INC)
+endif
+
 #
 # Directories for mig generated files
 #

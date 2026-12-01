@@ -33,7 +33,10 @@
 #include <kern/thread_call.h>
 
 struct ksyn_waitq_element {
-#if __LP64__
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	/* OP2: the built-in libpthread-486 (bsd/pthread/op2_libpthread) includes the trailing kwe_uth pointer */
+	char opaque[56];
+#elif __LP64__
 	char opaque[48];
 #else
 	char opaque[32];

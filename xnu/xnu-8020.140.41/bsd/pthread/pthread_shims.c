@@ -319,6 +319,13 @@ psynch_wait_wakeup(uintptr_t kwq, struct ksyn_waitq_element *kwe,
 void
 pthread_init(void)
 {
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	/* OP2: no kexts load; the provider is built in (bsd/pthread/op2_pthread_init.c, libpthread-486.100.11) */
+	if (!pthread_functions) {
+		extern void op2_pthread_register(void);
+		op2_pthread_register();
+	}
+#endif
 	if (!pthread_functions) {
 		panic("pthread kernel extension not loaded (function table is NULL).");
 	}
