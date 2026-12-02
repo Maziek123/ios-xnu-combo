@@ -29,3 +29,4 @@
 /tools/camgrab/camgrab.app/
 # private: AI chat transcripts, session prompts (README "Repository layout")
 /history/
+/out/op2audio-ios15/

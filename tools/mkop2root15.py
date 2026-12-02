@@ -27,6 +27,7 @@ Defaults:
 
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -140,6 +141,35 @@ def tweak_keybag(root):
     print(f"  [KEYBAG] /private/var/keybags/systembag.kb ({os.path.getsize(kb)} bytes, KeyBagKeys stand-in)")
 
 
+def tweak_audio(root):
+    """
+    mediaserverd crashed every ~15 s (SIGSEGV, NULL + 0x388 in /Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin): with no
+    audio hardware device, VirtualAudio finds no 'vdef' (default virtual) device and uses the NULL result. As on main
+    (tools/rootfs_audio.py), install OP2NullAudio.driver, a silent 48 kHz stereo output (userland/op2audio, built for
+    iOS 15 by build-ios15.sh into out/op2audio-ios15). Only the driver: main's other audio changes (moving AirPlay,
+    CarPlay, Bluetooth... plug-ins aside) come back only if iOS 15's log shows them blocking.
+    """
+    src = os.path.join(REPO_ROOT, 'out/op2audio-ios15/OP2NullAudio.driver')
+    if not os.path.isdir(src):
+        sys.exit("out/op2audio-ios15/OP2NullAudio.driver missing: run userland/op2audio/build-ios15.sh")
+    dst = os.path.join(root, 'Library/Audio/Plug-Ins/HAL/OP2NullAudio.driver')
+    if os.path.isdir(dst):
+        shutil.rmtree(dst)
+    shutil.copytree(src, dst)
+    print(f"  [AUDIO] /Library/Audio/Plug-Ins/HAL/OP2NullAudio.driver ({os.path.getsize(os.path.join(dst, 'OP2NullAudio'))} bytes)")
+    # With OP2NullAudio installed mediaserverd still crashed at the same place (logs/daily-20261202-211530.log):
+    # iOS 15's VirtualAudio builds its devices ("VADs") from audio ports (speaker, mic, Bluetooth, ...), which a plain
+    # silent device does not provide. Moved aside (not deleted), as main's HAL.op2-off: mediaserverd runs with the
+    # silent device only.
+    va = os.path.join(root, 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin')
+    off = os.path.join(root, 'Library/Audio/Plug-Ins/HAL.op2-off')
+    if os.path.isdir(va):
+        os.makedirs(off, exist_ok=True)
+        shutil.move(va, os.path.join(off, 'VirtualAudio.plugin'))
+    print(f"  [AUDIO] VirtualAudio.plugin in /Library/Audio/Plug-Ins/HAL.op2-off: "
+          f"{os.path.isdir(os.path.join(off, 'VirtualAudio.plugin'))}")
+
+
 def check_root(root):
     v = plistlib.load(open(os.path.join(root, 'System/Library/CoreServices/SystemVersion.plist'), 'rb'))
     print(f"  [CHECK] {v.get('ProductName')} {v.get('ProductVersion')} ({v.get('ProductBuildVersion')})")
@@ -161,6 +191,7 @@ def tweak_only(img):
         tweak_timezone(mnt)
         tweak_preboot(mnt)
         tweak_keybag(mnt)
+        tweak_audio(mnt)
         check_root(mnt)
         run(['sync'])
     finally:
@@ -208,6 +239,7 @@ def main():
             tweak_timezone(dst_mnt)
             tweak_preboot(dst_mnt)
             tweak_keybag(dst_mnt)
+            tweak_audio(dst_mnt)
             check_root(dst_mnt)
             run(['sync'])
             print("  " + run(['df', '-h', dst_mnt]).stdout.strip().splitlines()[-1])
