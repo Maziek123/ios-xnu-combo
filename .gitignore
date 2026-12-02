@@ -22,6 +22,7 @@
 /out/op2netd/
 /out/xnu-boot.img
 /out/ios15-test-rd.img
+/out/ios15-userdata.dmg
 /xnu/xnu-4903.270.47/BUILD/
 /xnu/xnu-8020.140.41/BUILD/
 /userland/OP2Metal/build/
