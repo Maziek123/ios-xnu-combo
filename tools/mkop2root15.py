@@ -121,6 +121,25 @@ def tweak_preboot(root):
     print(f"  [PREBOOT] /private/preboot/{h[:12]}.../usr/standalone/firmware ({len(os.listdir(dst))} entries)")
 
 
+def tweak_keybag(root):
+    """
+    iOS 15's keybagd (MKB_INIT, the launchd boot task "keybag") reads /private/var/keybags/systembag.kb after
+    AppleKeyStore reports the system bag as loaded, and reboots ("FATAL KEYBAG ERROR: kb_load") if the file is missing.
+    iOS 12's keybagd never read it. On an iPhone the restore writes this file. Our device tree has no effaceable storage,
+    so keybagd takes its "No Crypto" path: the file is a property list holding a dictionary with a CFData "KeyBagKeys".
+    In that path the data is not passed to AppleKeyStore, and our stand-in (OP2KeyStore.cpp) would accept any bag anyway.
+    """
+    d = os.path.join(root, 'private/var/keybags')
+    os.makedirs(d, exist_ok=True)
+    os.chmod(d, 0o700)
+    kb = os.path.join(d, 'systembag.kb')
+    if not os.path.exists(kb):
+        with open(kb, 'wb') as f:
+            plistlib.dump({'KeyBagKeys': b'OP2 no-effaceable stand-in system keybag'}, f, fmt=plistlib.FMT_BINARY)
+        os.chmod(kb, 0o600)
+    print(f"  [KEYBAG] /private/var/keybags/systembag.kb ({os.path.getsize(kb)} bytes, KeyBagKeys stand-in)")
+
+
 def check_root(root):
     v = plistlib.load(open(os.path.join(root, 'System/Library/CoreServices/SystemVersion.plist'), 'rb'))
     print(f"  [CHECK] {v.get('ProductName')} {v.get('ProductVersion')} ({v.get('ProductBuildVersion')})")
@@ -141,6 +160,7 @@ def tweak_only(img):
         tweak_fstab(mnt)
         tweak_timezone(mnt)
         tweak_preboot(mnt)
+        tweak_keybag(mnt)
         check_root(mnt)
         run(['sync'])
     finally:
@@ -187,6 +207,7 @@ def main():
             tweak_fstab(dst_mnt)
             tweak_timezone(dst_mnt)
             tweak_preboot(dst_mnt)
+            tweak_keybag(dst_mnt)
             check_root(dst_mnt)
             run(['sync'])
             print("  " + run(['df', '-h', dst_mnt]).stdout.strip().splitlines()[-1])
