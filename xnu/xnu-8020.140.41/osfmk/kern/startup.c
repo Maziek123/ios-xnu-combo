@@ -734,6 +734,18 @@ kernel_bootstrap_thread(void)
 	kernel_bootstrap_log("vnguard_policy_init");
 	vnguard_policy_init();
 #endif
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	/*
+	 * OP2: the built-in AMFI/Sandbox/Quarantine MAC policies (bsd/kern/op2_amfi.c). Registered here, like vnguard,
+	 * because mac_policy_list is SECURITY_READ_ONLY_LATE in xnu-8020: from bsd_init (as on main's xnu-4903) the
+	 * write faulted ("Unexpected fault in kernel static region" in mac_policy_register) after machine_lockdown.
+	 */
+	{
+		extern void op2_amfi_policy_register(void);
+		kernel_bootstrap_log("op2_amfi_policy_register");
+		op2_amfi_policy_register();
+	}
+#endif
 #endif
 
 #if CONFIG_DTRACE
