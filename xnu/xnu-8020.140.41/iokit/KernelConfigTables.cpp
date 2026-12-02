@@ -56,6 +56,12 @@ const char * gIOKernelConfigTables =
     "     'IOProviderClass' = IOResources;"
     "     'IOMatchCategory' = AppleKeyStore;"
     "   },"
+    /* OP2: the AppleMobileFileIntegrity stand-in (iokit/Kernel/arm/OP2AMFIService.cpp) */
+    "   {"
+    "     'IOClass'         = AppleMobileFileIntegrity;"
+    "     'IOProviderClass' = IOResources;"
+    "     'IOMatchCategory' = AppleMobileFileIntegrity;"
+    "   },"
 #endif
     "   {"
     "     'IOClass'         = IOPanicPlatform;"

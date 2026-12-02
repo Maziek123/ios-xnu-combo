@@ -12,3 +12,4 @@ iokit/Kernel/arm/OP2CPU.cpp					optional iokitcpp
 iokit/Kernel/arm/OP2PlatformExpert.cpp				optional iokitcpp
 iokit/Kernel/arm/OP2Entitlements.cpp				optional iokitcpp
 iokit/Kernel/arm/OP2KeyStore.cpp				optional iokitcpp
+iokit/Kernel/arm/OP2AMFIService.cpp				optional iokitcpp
