@@ -152,6 +152,18 @@ op2_mac_policy_syscall(struct proc *p, int call, user_addr_t arg)
 	}
 }
 
+/* "Audio" anywhere in a file name (the kernel has no strstr) */
+static bool
+op2_name_has_audio(const char *n)
+{
+	for (; *n != '\0'; n++) {
+		if (strncmp(n, "Audio", 5) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static int
 op2_mac_vnode_check_signature(struct vnode *vp, __unused struct label *label,
     __unused cpu_type_t cpu_type, struct cs_blob *cs_blob,
@@ -172,6 +184,12 @@ op2_mac_vnode_check_signature(struct vnode *vp, __unused struct label *label,
 			csblob_os_entitlements_set(cs_blob, ent);   /* retains */
 			osobject_release(ent);
 		}
+	}
+	/* audio plug-ins (HAL drivers, mediaserverd's plug-ins): which ones load, 30 lines at most */
+	static int op2_audio_logged;
+	if (vp != NULL && vp->v_name != NULL && op2_name_has_audio(vp->v_name) && op2_audio_logged < 30) {
+		op2_audio_logged++;
+		printf("OP2 MAC: signature for '%s' (audio plug-in)\n", vp->v_name);
 	}
 	extern int cs_debug;
 	if (cs_debug > 0 && vp != NULL && vp->v_name != NULL) {

@@ -162,6 +162,33 @@ void dtrace_proc_exit(proc_t p);
  * PCs (current thread), and the shared-cache slide so PCs in the cache can be symbolized (address - slide).
  */
 extern uint32_t op2_shared_region_slide(task_t task);
+#include <sys/bsdtask_info.h>
+/* "file+0xoffset" for a user address: the file the region maps and the address's offset in that file */
+static void
+op2_crash_where(proc_t p, uintptr_t pc, char *buf, size_t len)
+{
+	struct proc_regioninfo_internal ri;
+	uintptr_t vnodeaddr = 0;
+	uint32_t vid = 0;
+	const char *name = NULL;
+	snprintf(buf, len, "?");
+	bzero(&ri, sizeof(ri));
+	if (pc == 0 || fill_procregioninfo(proc_task(p), pc, &ri, &vnodeaddr, &vid) == 0 || pc < ri.pri_address) {
+		return;
+	}
+	if (vnodeaddr != 0 && vnode_getwithvid((vnode_t)vnodeaddr, vid) == 0) {
+		name = vnode_getname((vnode_t)vnodeaddr);
+		snprintf(buf, len, "%s+0x%llx", name ? name : "(no name)",
+		    (unsigned long long)(pc - ri.pri_address + ri.pri_offset));
+		if (name != NULL) {
+			vnode_putname(name);
+		}
+		vnode_put((vnode_t)vnodeaddr);
+	} else {
+		snprintf(buf, len, "anon+0x%llx", (unsigned long long)(pc - ri.pri_address));
+	}
+}
+
 static void
 op2_log_crash(proc_t p, int rv, struct uthread *ut)
 {
@@ -182,6 +209,13 @@ op2_log_crash(proc_t p, int rv, struct uthread *ut)
 	    PROC_HAS_EXITREASON(p) ? (unsigned long long)p->p_exit_reason->osr_code : 0ULL,
 	    (unsigned long)bt[0], (unsigned long)bt[1], (unsigned long)bt[2], (unsigned long)bt[3], n,
 	    op2_shared_region_slide(proc_task(p)));
+	if (p == current_proc()) {
+		char w[3][80];
+		for (unsigned int i = 0; i < 3; i++) {
+			op2_crash_where(p, i < n ? bt[i] : 0, w[i], sizeof(w[i]));
+		}
+		printf("OP2 CRASH:   at %s <- %s <- %s\n", w[0], w[1], w[2]);
+	}
 }
 #endif /* ARM64_BOARD_CONFIG_MSM8994 */
 #endif /* CONFIG_MACF */
