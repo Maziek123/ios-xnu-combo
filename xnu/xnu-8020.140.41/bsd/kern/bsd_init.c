@@ -903,6 +903,17 @@ bsd_init(void)
 		/* Non MacOS */
 		require_rootauth = TRUE;
 #endif // XNU_TARGET_OS_OSX && defined(__arm64__)
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+		/*
+		 * OP2: the root is an HFS+ copy of iOS 15's system volume on the eMMC userdata partition
+		 * (tools/mkop2root15.py), not Apple's sealed APFS snapshot, so FSIOC_KERNEL_ROOTAUTH cannot succeed.
+		 * xnu-4903 (main, iOS 12) had no such check.
+		 */
+		if (require_rootauth) {
+			printf("OP2: root volume sealedness not enforced (HFS root, no signed APFS snapshot)\n");
+			require_rootauth = FALSE;
+		}
+#endif
 
 		if (require_rootauth) {
 			/* enforce sealedness */
