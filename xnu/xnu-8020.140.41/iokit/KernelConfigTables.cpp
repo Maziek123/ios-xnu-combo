@@ -62,6 +62,18 @@ const char * gIOKernelConfigTables =
     "     'IOProviderClass' = IOResources;"
     "     'IOMatchCategory' = AppleMobileFileIntegrity;"
     "   },"
+    /* OP2 (from main): the IOWatchdog stand-in watchdogd checks in with (iokit/Kernel/arm/OP2Watchdog.cpp) */
+    "   {"
+    "     'IOClass'         = IOWatchdog;"
+    "     'IOProviderClass' = IOResources;"
+    "     'IOMatchCategory' = IOWatchdog;"
+    "   },"
+    /* OP2: the primary PMU stand-in watchdogd looks up (iokit/Kernel/arm/OP2PMU.cpp) */
+    "   {"
+    "     'IOClass'         = OP2PMU;"
+    "     'IOProviderClass' = IOResources;"
+    "     'IOMatchCategory' = OP2PMU;"
+    "   },"
 #endif
     "   {"
     "     'IOClass'         = IOPanicPlatform;"
