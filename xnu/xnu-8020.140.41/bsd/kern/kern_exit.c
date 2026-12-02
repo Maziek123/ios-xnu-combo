@@ -189,6 +189,54 @@ op2_crash_where(proc_t p, uintptr_t pc, char *buf, size_t len)
 	}
 }
 
+/*
+ * Crash Reporter annotations (__DATA,__crash_info: version, message, signature, backtrace, message2, ...) of the
+ * libraries that explain an abort: libc++abi ("terminating with uncaught exception of type ..."), CoreFoundation
+ * (uncaught NSException reason), libsystem_c, Foundation, libdispatch. Unslid addresses in the iOS 15.6 19G71
+ * arm64 shared cache (otool -l of the extracted dylibs); the cache slide is added. Another cache gives nonsense,
+ * which the version check and copyin mostly reject.
+ */
+static const struct {
+	const char *lib;
+	uint64_t addr;
+} op2_crash_info[] = {
+	{ "libc++abi", 0x1f62f7940ULL },
+	{ "CoreFoundation", 0x1f58b6968ULL },
+	{ "libsystem_c", 0x1f5ddb4d0ULL },
+	{ "Foundation", 0x1f5902fd8ULL },
+	{ "libdispatch", 0x1f58ad340ULL },
+};
+
+static void
+op2_print_user_string(const char *lib, const char *what, uint64_t uaddr)
+{
+	char buf[200];
+	size_t done = 0;
+	if (uaddr == 0 || copyinstr((user_addr_t)uaddr, buf, sizeof(buf), &done) == EFAULT) {
+		return;
+	}
+	buf[sizeof(buf) - 1] = '\0';
+	if (buf[0] != '\0') {
+		printf("OP2 CRASH:   %s %s: %s\n", lib, what, buf);
+	}
+}
+
+static void
+op2_log_crash_info(uint32_t slide)
+{
+	for (unsigned int i = 0; i < sizeof(op2_crash_info) / sizeof(op2_crash_info[0]); i++) {
+		uint64_t ann[5] = { 0 };   /* version, message, signature_string, backtrace, message2 */
+		if (copyin((user_addr_t)(op2_crash_info[i].addr + slide), ann, sizeof(ann)) != 0) {
+			continue;
+		}
+		if (ann[0] == 0 || ann[0] > 16) {
+			continue;
+		}
+		op2_print_user_string(op2_crash_info[i].lib, "message", ann[1]);
+		op2_print_user_string(op2_crash_info[i].lib, "message2", ann[4]);
+	}
+}
+
 static void
 op2_log_crash(proc_t p, int rv, struct uthread *ut)
 {
@@ -215,6 +263,7 @@ op2_log_crash(proc_t p, int rv, struct uthread *ut)
 			op2_crash_where(p, i < n ? bt[i] : 0, w[i], sizeof(w[i]));
 		}
 		printf("OP2 CRASH:   at %s <- %s <- %s\n", w[0], w[1], w[2]);
+		op2_log_crash_info(op2_shared_region_slide(proc_task(p)));
 	}
 }
 #endif /* ARM64_BOARD_CONFIG_MSM8994 */
