@@ -17,6 +17,7 @@ which main's HFS maps to root on the phone (bsd/op2_hfs/core/hfs_catalog.c), exa
 
 Usage:
   python3 tools/mkop2root15.py [IPSW_OR_DMG] [OUT_IMG] [SIZE_GB]
+  python3 tools/mkop2root15.py --tweak-only [IMG]     # re-apply the tweaks to an existing image (no copy)
 Defaults:
   IPSW_OR_DMG = ~/Downloads/iPhone_5.5_15.6_19G71_Restore.ipsw (the root DMG is taken from it: 078-33950-077.dmg)
   OUT_IMG     = out/ios15-userdata.dmg   (generated, gitignored)
@@ -102,6 +103,24 @@ def tweak_timezone(root):
     print("  [TIMEZONE] /var/db/timezone/zoneinfo -> /usr/share/zoneinfo.default")
 
 
+def tweak_preboot(root):
+    """
+    iOS 15's mount-phase-1 bind-mounts /private/preboot/<boot-manifest-hash>/usr/standalone/firmware over
+    /usr/standalone/firmware. On an iPhone that is the Preboot APFS volume; our single HFS root has an empty
+    /private/preboot, so the mount failed ("Operation not permitted") and launchd panicked (exit 77). Recreate the path
+    with a copy of the root's own firmware folder. The hash is the device tree's /chosen boot-manifest-hash
+    (tools/mkadt.py), which is what mount uses.
+    """
+    sys.path.insert(0, os.path.join(REPO_ROOT, 'tools'))
+    from mkadt import BOOT_MANIFEST_HASH
+    h = BOOT_MANIFEST_HASH.hex().upper()
+    dst = os.path.join(root, 'private/preboot', h, 'usr/standalone/firmware')
+    if not os.path.isdir(dst):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        subprocess.run(['cp', '-Rp', os.path.join(root, 'usr/standalone/firmware'), dst], check=True)
+    print(f"  [PREBOOT] /private/preboot/{h[:12]}.../usr/standalone/firmware ({len(os.listdir(dst))} entries)")
+
+
 def check_root(root):
     v = plistlib.load(open(os.path.join(root, 'System/Library/CoreServices/SystemVersion.plist'), 'rb'))
     print(f"  [CHECK] {v.get('ProductName')} {v.get('ProductVersion')} ({v.get('ProductBuildVersion')})")
@@ -114,7 +133,24 @@ def check_root(root):
     print(f"  [CHECK] /sbin/launchd, /usr/lib/dyld present; shared caches: {sorted(os.listdir(caches)) if os.path.isdir(caches) else 'none'}")
 
 
+def tweak_only(img):
+    """Apply the tweaks to an existing image (no copy), as tools/mkop2root.py can for the iOS 12 image."""
+    mnt = attach(img, readonly=False)
+    try:
+        tweak_directories(mnt)
+        tweak_fstab(mnt)
+        tweak_timezone(mnt)
+        tweak_preboot(mnt)
+        check_root(mnt)
+        run(['sync'])
+    finally:
+        run(['hdiutil', 'detach', mnt, '-force'], check=False)
+    print(f"[SUCCESS] tweaks applied to {img}")
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == '--tweak-only':
+        return tweak_only(sys.argv[2] if len(sys.argv) > 2 else os.path.join(REPO_ROOT, 'out/ios15-userdata.dmg'))
     src = os.path.expanduser(sys.argv[1] if len(sys.argv) > 1 else '~/Downloads/iPhone_5.5_15.6_19G71_Restore.ipsw')
     out_img = sys.argv[2] if len(sys.argv) > 2 else os.path.join(REPO_ROOT, 'out/ios15-userdata.dmg')
     size_gb = int(sys.argv[3]) if len(sys.argv) > 3 else 12
@@ -150,6 +186,7 @@ def main():
             tweak_directories(dst_mnt)
             tweak_fstab(dst_mnt)
             tweak_timezone(dst_mnt)
+            tweak_preboot(dst_mnt)
             check_root(dst_mnt)
             run(['sync'])
             print("  " + run(['df', '-h', dst_mnt]).stdout.strip().splitlines()[-1])
