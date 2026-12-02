@@ -24,6 +24,12 @@
 #include <sys/codesign.h>
 #include <kern/cs_blobs.h>
 #include <security/mac_policy.h>
+#include <sys/ubc_internal.h>   /* ios15: struct cs_blob (csb_entitlements_blob) */
+#include <libkern/libkern.h>     /* osobject_release */
+
+/* ios15: the entitlements provider (iokit/Kernel/arm/OP2Entitlements.cpp) */
+void *op2_entitlements_create(const void *raw_entitlements_blob);
+void op2_entitlements_register_amfi(void);
 
 #define AMFI_CALL_DYLD_POLICY_SELF    0x5a
 #define AMFI_CALL_DYLD_POLICY_PROC    0x5b
@@ -148,13 +154,24 @@ op2_mac_policy_syscall(struct proc *p, int call, user_addr_t arg)
 
 static int
 op2_mac_vnode_check_signature(struct vnode *vp, __unused struct label *label,
-    __unused cpu_type_t cpu_type, __unused struct cs_blob *cs_blob,
+    __unused cpu_type_t cpu_type, struct cs_blob *cs_blob,
     unsigned int *cs_flags, __unused unsigned int *signer_type,
     __unused int flags, __unused unsigned int platform,  /* ios15: new in xnu-8020's mpo_vnode_check_signature_t */
     __unused char **fatal_failure_desc, __unused size_t *fatal_failure_desc_len)
 {
 	if (cs_flags != NULL) {
 		*cs_flags |= CS_VALID | CS_SIGNED | CS_PLATFORM_BINARY | CS_DEBUGGED;
+	}
+	/*
+	 * ios15: attach the signature's entitlements, as AMFI does. xnu-8020 reads entitlements only through this object
+	 * (IOTaskHasEntitlement, IOUserClient, csops); ubc_cs_blob_add drops csb_entitlements_blob right after this hook.
+	 */
+	if (cs_blob != NULL && cs_blob->csb_entitlements_blob != NULL && cs_blob->csb_entitlements == NULL) {
+		void *ent = op2_entitlements_create(cs_blob->csb_entitlements_blob);
+		if (ent != NULL) {
+			csblob_os_entitlements_set(cs_blob, ent);   /* retains */
+			osobject_release(ent);
+		}
 	}
 	extern int cs_debug;
 	if (cs_debug > 0 && vp != NULL && vp->v_name != NULL) {
@@ -238,6 +255,10 @@ void
 op2_amfi_policy_register(void)
 {
 	int err;
+
+	/* ios15: the kernel's AMFI interface for entitlements; before machine_lockdown like the policies (amfi is
+	 * SECURITY_READ_ONLY_LATE) */
+	op2_entitlements_register_amfi();
 
 	err = mac_policy_register(&op2_amfi_mac_conf, &op2_amfi_mac_handle, NULL);
 	printf("OP2 MAC: policy register '%s' -> %s (err=%d, handle=%u)\n",

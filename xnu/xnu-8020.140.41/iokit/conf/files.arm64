@@ -10,3 +10,4 @@ iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
 iokit/Kernel/arm/OP2Watchdog.cpp				optional iokitcpp
 iokit/Kernel/arm/OP2CPU.cpp					optional iokitcpp
 iokit/Kernel/arm/OP2PlatformExpert.cpp				optional iokitcpp
+iokit/Kernel/arm/OP2Entitlements.cpp				optional iokitcpp
