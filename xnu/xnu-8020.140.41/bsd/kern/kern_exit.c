@@ -153,6 +153,37 @@ void dtrace_proc_exit(proc_t p);
 #include <security/mac_framework.h>
 #include <security/mac_mach_internal.h>
 #include <sys/syscall.h>
+#include <pexpert/arm64/board_config.h>
+
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+/*
+ * OnePlus 2: one line per crashing process (40 at most), since 8020 prints only "Too many corpses being created"
+ * when no crash reporter takes the corpse. Signal, Mach exception + code/subcode, exit reason, the first user
+ * PCs (current thread), and the shared-cache slide so PCs in the cache can be symbolized (address - slide).
+ */
+extern uint32_t op2_shared_region_slide(task_t task);
+static void
+op2_log_crash(proc_t p, int rv, struct uthread *ut)
+{
+	static int logged;
+	if (logged >= 40) {
+		return;
+	}
+	logged++;
+	uintptr_t bt[4] = { 0 };
+	unsigned int n = 0;
+	if (p == current_proc()) {
+		struct backtrace_user_info btinfo = BTUINFO_INIT;
+		n = backtrace_user(bt, 4, NULL, &btinfo);
+	}
+	printf("OP2 CRASH: %s[%d] sig %d exc %d code 0x%llx sub 0x%llx reason %u/0x%llx pc 0x%lx lr 0x%lx 0x%lx 0x%lx (%u) "
+	    "cache slide 0x%x\n", p->p_comm, proc_getpid(p), WTERMSIG(rv), ut->uu_exception, (unsigned long long)ut->uu_code,
+	    (unsigned long long)ut->uu_subcode, PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_namespace : 0,
+	    PROC_HAS_EXITREASON(p) ? (unsigned long long)p->p_exit_reason->osr_code : 0ULL,
+	    (unsigned long)bt[0], (unsigned long)bt[1], (unsigned long)bt[2], (unsigned long)bt[3], n,
+	    op2_shared_region_slide(proc_task(p)));
+}
+#endif /* ARM64_BOARD_CONFIG_MSM8994 */
 #endif /* CONFIG_MACF */
 
 #if CONFIG_MEMORYSTATUS
@@ -1289,6 +1320,9 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
 		    ((int)ut->uu_code & 0xfffff);
 		subcode = ut->uu_subcode;
 		etype = ut->uu_exception;
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+		op2_log_crash(p, rv, ut);
+#endif
 
 		/* Defualt to EXC_CRASH if the exception is not an EXC_RESOURCE or EXC_GUARD */
 		if (etype != EXC_RESOURCE || etype != EXC_GUARD) {

@@ -3521,3 +3521,20 @@ vm_shared_region_root_dir(
 	vm_shared_region_unlock();
 	return vnode;
 }
+
+#include <pexpert/arm64/board_config.h>
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+/* OnePlus 2: the shared-cache slide of a task, for the crash line in bsd/kern/kern_exit.c (0 = no shared region) */
+uint32_t op2_shared_region_slide(task_t task);
+uint32_t
+op2_shared_region_slide(task_t task)
+{
+	vm_shared_region_t sr = vm_shared_region_get(task);
+	uint32_t slide = 0;
+	if (sr != NULL) {
+		slide = sr->sr_slide;
+		vm_shared_region_deallocate(sr);
+	}
+	return slide;
+}
+#endif /* ARM64_BOARD_CONFIG_MSM8994 */
