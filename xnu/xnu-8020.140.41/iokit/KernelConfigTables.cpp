@@ -50,6 +50,12 @@ const char * gIOKernelConfigTables =
     "     'IONameMatch'     = 'arm,cortex-a53';"
     "     'IOProbeScore'    = 10000:32;"
     "   },"
+    /* OP2 (from main): the AppleKeyStore stand-in (iokit/Kernel/arm/OP2KeyStore.cpp) */
+    "   {"
+    "     'IOClass'         = AppleKeyStore;"
+    "     'IOProviderClass' = IOResources;"
+    "     'IOMatchCategory' = AppleKeyStore;"
+    "   },"
 #endif
     "   {"
     "     'IOClass'         = IOPanicPlatform;"
