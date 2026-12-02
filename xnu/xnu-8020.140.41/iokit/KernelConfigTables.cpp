@@ -80,6 +80,13 @@ const char * gIOKernelConfigTables =
     "     'IOProviderClass' = IOResources;"
     "     'IOMatchCategory' = IOCoreSurfaceRoot;"
     "   },"
+    /* OP2 (from main, I9 step D2): the display (iokit/Kernel/arm/OP2Framebuffer.cpp) on the /arm-io/disp0 nub */
+    "   {"
+    "     'IOClass'         = AppleCLCD;"
+    "     'IOProviderClass' = IOPlatformDevice;"
+    "     'IONameMatch'     = ('disp0', 'op2,display');"
+    "     'IOProbeScore'    = 10000:32;"
+    "   },"
 #endif
     "   {"
     "     'IOClass'         = IOPanicPlatform;"
