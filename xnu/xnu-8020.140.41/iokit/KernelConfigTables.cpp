@@ -74,6 +74,12 @@ const char * gIOKernelConfigTables =
     "     'IOProviderClass' = IOResources;"
     "     'IOMatchCategory' = OP2PMU;"
     "   },"
+    /* OP2 (from main, I9 step D1): the IOSurface stand-in (iokit/Kernel/arm/OP2Surface.cpp) */
+    "   {"
+    "     'IOClass'         = IOCoreSurfaceRoot;"
+    "     'IOProviderClass' = IOResources;"
+    "     'IOMatchCategory' = IOCoreSurfaceRoot;"
+    "   },"
 #endif
     "   {"
     "     'IOClass'         = IOPanicPlatform;"
