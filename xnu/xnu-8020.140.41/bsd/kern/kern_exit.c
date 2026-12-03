@@ -207,18 +207,32 @@ static const struct {
 	{ "libdispatch", 0x1f58ad340ULL },
 };
 
+/* up to 1 KB of a crash message, printed in 160-character pieces ("+" marks a continuation line) */
+#define OP2_CRASH_MSG_MAX   1024
+#define OP2_CRASH_MSG_PIECE 160
 static void
 op2_print_user_string(const char *lib, const char *what, uint64_t uaddr)
 {
-	char buf[200];
 	size_t done = 0;
-	if (uaddr == 0 || copyinstr((user_addr_t)uaddr, buf, sizeof(buf), &done) == EFAULT) {
+	if (uaddr == 0) {
 		return;
 	}
-	buf[sizeof(buf) - 1] = '\0';
-	if (buf[0] != '\0') {
-		printf("OP2 CRASH:   %s %s: %s\n", lib, what, buf);
+	char *buf = (char *)kalloc_data(OP2_CRASH_MSG_MAX, Z_WAITOK | Z_ZERO);
+	if (buf == NULL) {
+		return;
 	}
+	if (copyinstr((user_addr_t)uaddr, buf, OP2_CRASH_MSG_MAX, &done) != EFAULT) {
+		buf[OP2_CRASH_MSG_MAX - 1] = '\0';
+		size_t len = strlen(buf);
+		for (size_t off = 0; off < len; off += OP2_CRASH_MSG_PIECE) {
+			char piece[OP2_CRASH_MSG_PIECE + 1];
+			size_t n = len - off < OP2_CRASH_MSG_PIECE ? len - off : OP2_CRASH_MSG_PIECE;
+			memcpy(piece, buf + off, n);
+			piece[n] = '\0';
+			printf("OP2 CRASH:   %s %s%s: %s\n", lib, what, off == 0 ? "" : " +", piece);
+		}
+	}
+	kfree_data(buf, OP2_CRASH_MSG_MAX);
 }
 
 static void
