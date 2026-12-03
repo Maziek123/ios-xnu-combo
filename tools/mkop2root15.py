@@ -170,6 +170,21 @@ def tweak_audio(root):
           f"{os.path.isdir(os.path.join(off, 'VirtualAudio.plugin'))}")
 
 
+def tweak_journal(root):
+    """
+    HFS+ journaling, as main's tools/rootfs-journal.sh does for the iOS 12 image. Every test boot ends with a reset
+    while / is mounted read-write; without a journal that left the volume damaged ("hfs: BlockMarkFreeInternal()
+    trying to free unallocated blocks", then containermanagerd's database unopenable, logs/daily-20261202-230840.log).
+    With it, the kernel's HFS replays the journal at the next mount.
+    """
+    run(['diskutil', 'enableJournal', root], check=False)
+    info = run(['diskutil', 'info', root], check=False).stdout
+    pers = [l.strip() for l in info.splitlines() if 'Personality' in l or 'Journal' in l]
+    print(f"  [JOURNAL] {'; '.join(pers) if pers else 'diskutil info gave nothing'}")
+    if not any('Journaled' in l for l in pers):
+        sys.exit("journaling did not turn on")
+
+
 def check_root(root):
     v = plistlib.load(open(os.path.join(root, 'System/Library/CoreServices/SystemVersion.plist'), 'rb'))
     print(f"  [CHECK] {v.get('ProductName')} {v.get('ProductVersion')} ({v.get('ProductBuildVersion')})")
@@ -192,6 +207,7 @@ def tweak_only(img):
         tweak_preboot(mnt)
         tweak_keybag(mnt)
         tweak_audio(mnt)
+        tweak_journal(mnt)
         check_root(mnt)
         run(['sync'])
     finally:
@@ -240,6 +256,7 @@ def main():
             tweak_preboot(dst_mnt)
             tweak_keybag(dst_mnt)
             tweak_audio(dst_mnt)
+            tweak_journal(dst_mnt)
             check_root(dst_mnt)
             run(['sync'])
             print("  " + run(['df', '-h', dst_mnt]).stdout.strip().splitlines()[-1])

@@ -1409,6 +1409,50 @@ static struct cdevsw op2_emmc_cdevsw = {
 	.d_type       = D_DISK,
 };
 
+/*
+ * ios15: flush the filesystems twice before the op2_deadline reset (45 s and 15 s before), as main's op2_snapshot.c
+ * top thread does (not ported). Every test boot ends with that reset while / is read-write; without the sync the
+ * volume kept half-written metadata (logs/daily-20261202-230840.log: HFS free-block errors, containermanagerd's
+ * database unopenable). Started from op2_emmc_init when writes are on; needs op2_deadline > 60.
+ */
+extern void IOSleep(unsigned int milliseconds);
+extern kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
+extern void thread_deallocate(thread_t thread);
+
+static void
+op2_presync_thread(__unused void *param, __unused wait_result_t wr)
+{
+	uint32_t deadline = 0;
+	int synced = 0;
+	PE_parse_boot_argn("op2_deadline", &deadline, sizeof(deadline));
+	if (deadline <= 60) {
+		return;
+	}
+	printf("OP2: pre-reset sync armed (%u s deadline: syncs at %u s and %u s)\n", deadline, deadline - 45,
+	    deadline - 15);
+	while (synced < 2) {
+		IOSleep(5000);
+		uint64_t secs = mach_absolute_time() / 19200000ULL;   /* 19.2 MHz counter */
+		if (synced == 0 && secs + 45 >= deadline) {
+			op2_fs_sync();
+			synced = 1;
+		} else if (synced == 1 && secs + 15 >= deadline) {
+			op2_fs_sync();
+			synced = 2;
+		}
+	}
+	/* returning from a kernel thread's entry terminates it */
+}
+
+static void
+op2_presync_start(void)
+{
+	thread_t th;
+	if (kernel_thread_start(op2_presync_thread, NULL, &th) == KERN_SUCCESS) {
+		thread_deallocate(th);
+	}
+}
+
 static int op2_emmc_init(void)
 {
 	char want[64] = "userdata";
@@ -1419,6 +1463,7 @@ static int op2_emmc_init(void)
 	if (rw != 0) {
 		op2_emmc_writable = 1;
 		printf("OP2 eMMC: write support ENABLED for partition \"%s\"\n", want);
+		op2_presync_start();
 	}
 
 	op2_emmc.regs = ml_io_map(SDHC_REG_BASE, 0x200);
