@@ -1,0 +1,271 @@
+diff --git a/userland/OP2Metal/OP2Metal.m b/userland/OP2Metal/OP2Metal.m
+index 4c78b38..bb5f368 100644
+--- a/userland/OP2Metal/OP2Metal.m
++++ b/userland/OP2Metal/OP2Metal.m
+@@ -382,12 +382,23 @@ sampleThreads(const char *why)
+ static void *
+ watchdogThread(__unused void *arg)
+ {
+-	unsigned samples = 0;
++	unsigned samples = 0, periodic = 0, elapsed = 0;
+ 	BOOL idleSampled = NO;
+-	while (samples < 3) {
++	while (samples < 3 || periodic < 5) {
+ 		sleep(5);
++		elapsed += 5;
+ 		uint64_t t = gBusySince, lp = gLastPipelineAt;
+ 		char why[100];
++		/* iOS 15: also every 40 s from 90 s on (5 times), whatever the state: a thread spinning at full CPU
++		 * after the first frames (2026-12-05, presents 3-12 a minute) showed nowhere else */
++		if (periodic < 5 && elapsed >= 90 && (elapsed - 90) % 40 == 0) {
++			snprintf(why, sizeof why, "periodic %u s, %u commits", elapsed, gCommitsSeen);
++			sampleThreads(why);
++			periodic++;
++			continue;
++		}
++		if (samples >= 3)
++			continue;
+ 		if (t && msSince(t) > 20000) {
+ 			snprintf(why, sizeof why, "stuck %.0f s in %s", msSince(t) / 1000, gBusyWhat ? gBusyWhat : "?");
+ 			sampleThreads(why);
+@@ -426,11 +437,94 @@ deviceTargetDeviceInfo(__unused id self, __unused SEL _cmd)
+ static Protocol *gProtocols[128];
+ static unsigned gProtocolCount = 0;
+ 
++/*
++ * Inherited-method trace (iOS 15 bring-up). Our classes subclass Apple's _MTL* classes, so a Metal method we do
++ * not override runs Apple's code silently (newPipelineLibraryWithFilePath:error: crashed that way). Each inherited
++ * method of a Metal.framework base class is pointed at _objc_msgForward; forwardInvocation: logs it once
++ * ("inherited -[cls sel]") and runs Apple's implementation unchanged. OP2MTL_NOTRACE=1 in the environment: off.
++ */
++@interface NSInvocation (OP2Private)
++- (void)invokeUsingIMP:(IMP)imp;
++@end
++
++#define OP2_TRACE_MAX 512
++static struct op2Traced {
++	Class cls;
++	SEL sel;
++	IMP imp;
++	const char *types;
++	int logged;
++} gTraced[OP2_TRACE_MAX];
++static unsigned gTracedCount;
++
++static struct op2Traced *
++tracedFor(Class cls, SEL sel)
++{
++	for (Class c = cls; c != Nil; c = class_getSuperclass(c))
++		for (unsigned i = 0; i < gTracedCount; i++)
++			if (gTraced[i].cls == c && gTraced[i].sel == sel)
++				return &gTraced[i];
++	return NULL;
++}
++
++static int
++traceSkip(const char *n)
++{
++	static const char *const skip[] = { "init", "dealloc", ".cxx", "retain", "release", "autorelease", "_try",
++		"_is", "allowsWeak", "class", "respondsToSelector:", "conformsToProtocol:", "isKindOfClass:",
++		"isMemberOfClass:", "methodSignatureForSelector:", "forwardInvocation:", "description", "debugDescription",
++		"hash", "isEqual:", "zone", "self", "copy", "mutableCopy", "finalize", "supportsFamily:", NULL };
++	for (unsigned i = 0; skip[i]; i++)
++		if (strncmp(n, skip[i], strlen(skip[i])) == 0)
++			return 1;
++	return 0;
++}
++
++static void
++traceInherited(Class cls)
++{
++	if (cls == Nil || getenv("OP2MTL_NOTRACE"))
++		return;
++	unsigned added = 0;
++	for (Class c = class_getSuperclass(cls); c != Nil; c = class_getSuperclass(c)) {
++		const char *img = class_getImageName(c);
++		if (img == NULL || strstr(img, "Metal.framework") == NULL)
++			break;
++		unsigned n = 0;
++		Method *ms = class_copyMethodList(c, &n);
++		for (unsigned i = 0; i < n && gTracedCount < OP2_TRACE_MAX; i++) {
++			SEL sel = method_getName(ms[i]);
++			const char *name = sel_getName(sel);
++			const char *types = method_getTypeEncoding(ms[i]);
++			if (types == NULL || traceSkip(name))
++				continue;
++			/* only selectors the class still inherits (not ours, not already traced) */
++			if (class_getMethodImplementation(cls, sel) != method_getImplementation(ms[i]))
++				continue;
++			@try {
++				if ([NSMethodSignature signatureWithObjCTypes:types] == nil)
++					continue;
++			} @catch (id e) {
++				continue;
++			}
++			gTraced[gTracedCount++] = (struct op2Traced){ cls, sel, method_getImplementation(ms[i]), types, 0 };
++			class_addMethod(cls, sel, _objc_msgForward, types);
++			added++;
++		}
++		free(ms);
++	}
++	op2_log(@"trace: %s: %u inherited Metal methods traced", class_getName(cls), added);
++}
++
++static NSMethodSignature *deviceMethodSignature(id self, SEL _cmd, SEL selector);
++
+ static id
+ deviceMethodSignature(id self, SEL _cmd, SEL selector)
+ {
+-	(void)self;
+ 	(void)_cmd;
++	struct op2Traced *t = tracedFor(object_getClass(self), selector);
++	if (t != NULL)
++		return [NSMethodSignature signatureWithObjCTypes:t->types];
+ 	for (unsigned i = 0; i < gProtocolCount; i++) {
+ 		struct objc_method_description desc = protocol_getMethodDescription(gProtocols[i], selector, NO, YES);
+ 		if (desc.name == NULL) {
+@@ -450,6 +544,16 @@ deviceForwardInvocation(id self, SEL _cmd, NSInvocation *invocation)
+ 	NSMethodSignature *sig = [invocation methodSignature];
+ 	NSUInteger retLen = [sig methodReturnLength];
+ 
++	struct op2Traced *t = tracedFor(object_getClass(self), sel);
++	if (t != NULL) {
++		if (!t->logged) {
++			t->logged = 1;
++			op2_log(@"inherited -[%s %s] %s", object_getClassName(self), sel_getName(sel), t->types);
++		}
++		[invocation invokeUsingIMP:t->imp];
++		return;
++	}
++
+ 	op2_log(@"unimpl -[%s %s] ret %lu", object_getClassName(self), sel_getName(sel), (unsigned long)retLen);
+ 
+ 	if (retLen > 0) {
+@@ -3191,6 +3295,23 @@ installHomeGestureFixes(void)
+ 	}
+ }
+ 
++/*
++ * iOS 15: QuartzCore (CA::OGL::new_metal_context) asks the device for a pipeline library
++ * (newPipelineLibraryWithFilePath:error:). The inherited _MTLDevice method builds
++ * MTLPipelineDescriptions from internal device state that OP2MetalDevice does not have and
++ * crashes (Metal+0x2f72c). Answer "no library": CA then compiles its pipelines itself, as it
++ * does when the library is disabled for frame capture.
++ */
++static id
++deviceNewPipelineLibrary(id self, SEL _cmd, id path, NSError **error)
++{
++	(void)self; (void)_cmd;
++	op2_log(@"newPipelineLibraryWithFilePath:%@ -> nil (no pipeline library)", path);
++	if (error != NULL)
++		*error = [NSError errorWithDomain:@"OP2Metal" code:1 userInfo:nil];
++	return nil;
++}
++
+ __attribute__((constructor)) static void
+ registerOP2Metal(void)
+ {
+@@ -3269,6 +3390,7 @@ registerOP2Metal(void)
+ 	class_addMethod(device, sel_registerName("maxFramebufferWidth"), (IMP)deviceMaxTextureDimension2D, "Q@:");
+ 	class_addMethod(device, sel_registerName("maxFramebufferHeight"), (IMP)deviceMaxTextureDimension2D, "Q@:");
+ 
++	class_addMethod(device, sel_registerName("newPipelineLibraryWithFilePath:error:"), (IMP)deviceNewPipelineLibrary, "@@:@^@");
+ 	class_addMethod(device, sel_registerName("newCommandQueue"), (IMP)deviceNewQueue, "@@:");
+ 	class_addMethod(device, sel_registerName("newCommandQueueWithMaxCommandBufferCount:"), (IMP)deviceNewQueueMax, "@@:Q");
+ 
+@@ -3501,4 +3623,9 @@ registerOP2Metal(void)
+ 			class_addMethod(device, sel_registerName(gStubSpecs[i].selector), (IMP)stubFactory, "@@:@");
+ 		}
+ 	}
++
++	Class traced[] = { device, gQueueClass, gCommandBufferClass, gBlitEncoderClass, gRenderEncoderClass,
++		gTextureClass, gPipelineClass, gBufferClass, gLibraryClass, gFunctionClass };
++	for (unsigned i = 0; i < sizeof(traced) / sizeof(traced[0]); i++)
++		traceInherited(traced[i]);
+ }
+diff --git a/userland/op2mtl/op2mtl.c b/userland/op2mtl/op2mtl.c
+index a224479..7bf34dd 100644
+--- a/userland/op2mtl/op2mtl.c
++++ b/userland/op2mtl/op2mtl.c
+@@ -98,6 +98,11 @@ pixel_format(uint32_t f)
+    case 71:  return PIPE_FORMAT_R8G8B8A8_SRGB;
+    case 80:  return PIPE_FORMAT_B8G8R8A8_UNORM;
+    case 81:  return PIPE_FORMAT_B8G8R8A8_SRGB;
++   case 43:  return PIPE_FORMAT_B5G5R5A1_UNORM;   /* BGR5A1Unorm */
++   /* iOS 15 asks for the extended-range (XR) formats: 552/553 BGRA10_XR(_sRGB), 554/555 BGR10_XR(_sRGB), 550/551
++    * private XR variants. The A430 has no XR; 8-bit BGRA storage keeps the standard range (first step). */
++   case 550: case 552: case 554: return PIPE_FORMAT_B8G8R8A8_UNORM;
++   case 551: case 553: case 555: return PIPE_FORMAT_B8G8R8A8_SRGB;
+    case 90:  return PIPE_FORMAT_R10G10B10A2_UNORM;
+    case 115: return PIPE_FORMAT_R16G16B16A16_FLOAT;
+    case 125: return PIPE_FORMAT_R32G32B32A32_FLOAT;
+@@ -1188,6 +1193,10 @@ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
+    memset(ve, 0, sizeof ve);
+    for (unsigned i = 0; i < vinfo.num_vertex_attributes; i++) {
+       const struct air_vertex_attribute *a = &vinfo.vertex_attributes[i];
++      /* an attribute the shader declares but never reads has no input (driver_location ~0u, nir_air.h):
++       * iOS 15's QuartzCore shaders have them (downsample_blur_vert_lph, std_vert0_lph); it needs no element */
++      if (a->driver_location == ~0u)
++         continue;
+       if (a->driver_location >= PIPE_MAX_ATTRIBS || a->index >= OP2MTL_MAX_ATTRIBS) {
+          fail("pipeline: %s: attribute %u out of range", d->vertex.name, a->index);
+          goto bad;
+diff --git a/xnu/xnu-8020.140.41/iokit/Kernel/IOPMrootDomain.cpp b/xnu/xnu-8020.140.41/iokit/Kernel/IOPMrootDomain.cpp
+index 06edc9c..0cacc4c 100644
+--- a/xnu/xnu-8020.140.41/iokit/Kernel/IOPMrootDomain.cpp
++++ b/xnu/xnu-8020.140.41/iokit/Kernel/IOPMrootDomain.cpp
+@@ -550,7 +550,17 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
+ #endif /* !defined(XNU_TARGET_OS_OSX) */
+ 
+ static uint32_t         gNoIdleFlag = 0;
++/*
++ * OP2 (as on main's iOS 12 kernel, from hakios): the system does not sleep. There is nothing to sleep into and
++ * nothing that would wake it; on iOS 15 a system sleep at ~295 s ran IOCPUSleepKernel on CPU 1 and panicked
++ * ("IOCPU.cpp:270 Assertion failed: cpu_number() == master_cpu", 2026-12-05). Refused at the policy gate
++ * (checkSystemSleepAllowed). Boot-arg syssleep=1 gives the old behaviour back.
++ */
++#if defined(ARM64_BOARD_CONFIG_MSM8994)
++static uint32_t         gSleepDisabledFlag = 1;
++#else
+ static uint32_t         gSleepDisabledFlag = 0;
++#endif
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+@@ -1573,6 +1583,12 @@ IOPMrootDomain::start( IOService * nub )
+ #endif /* DEVELOPMENT || DEBUG */
+ 
+ 	PE_parse_boot_argn("noidle", &gNoIdleFlag, sizeof(gNoIdleFlag));
++	{
++		uint32_t syssleep = 0;
++		if (PE_parse_boot_argn("syssleep", &syssleep, sizeof(syssleep)) && syssleep) {
++			gSleepDisabledFlag = 0;
++		}
++	}
+ 	PE_parse_boot_argn("swd_sleeptimeout", &gSwdSleepTimeout, sizeof(gSwdSleepTimeout));
+ 	PE_parse_boot_argn("swd_waketimeout", &gSwdWakeTimeout, sizeof(gSwdWakeTimeout));
+ 	PE_parse_boot_argn("swd_timeout", &gSwdSleepWakeTimeout, sizeof(gSwdSleepWakeTimeout));
+diff --git a/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2Framebuffer.cpp b/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2Framebuffer.cpp
+index 0c76d08..d7c5f97 100644
+--- a/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2Framebuffer.cpp
++++ b/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2Framebuffer.cpp
+@@ -1644,8 +1644,19 @@ op2_fb_sample_nz_fast(OP2Surface *s, uint32_t cap)
+ 	    (uint64_t)s->offset + (uint64_t)s->height * s->bytesPerRow > s->memory->getLength()) {
+ 		return 0;
+ 	}
++	/*
++	 * GPU path (metal>=2): the GPU writes the surface's pages behind the CPU's caches, and this check runs before the
++	 * copy's op2_civac, so it read stale lines (zeros): every GPU frame looked empty and the boot splash was kept
++	 * (2026-12-05, 2256 GPU frames, Apple logo on screen). Clean+invalidate each sampled line first.
++	 */
++	bool gpu = op2_gpu_renders();
+ 	for (uint32_t y = 0; y < s->height; y += 32) {
+ 		const uint32_t *row = (const uint32_t *)(psrc + s->offset + (uint64_t)y * s->bytesPerRow);
++		if (gpu) {
++			for (uint32_t x = 0; x < s->width; x += 32)
++				__asm__ volatile("dc civac, %0" : : "r"(&row[x]) : "memory");
++			__asm__ volatile("dsb sy" ::: "memory");
++		}
+ 		for (uint32_t x = 0; x < s->width; x += 32) {
+ 			if ((row[x] & 0x00ffffff) != 0 && ++nz >= cap) {
+ 				return nz;
