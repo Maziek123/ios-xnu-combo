@@ -87,6 +87,25 @@ const char * gIOKernelConfigTables =
     "     'IONameMatch'     = ('disp0', 'op2,display');"
     "     'IOProbeScore'    = 10000:32;"
     "   },"
+    /* OP2 (from main, I9 step D5 first part, 2026-12-04): Home button HID service (iokit/Kernel/arm/OP2Buttons.cpp) */
+    "   {"
+    "     'IOClass'         = OP2Buttons;"
+    "     'IOProviderClass' = IOResources;"
+    "     'IOMatchCategory' = OP2Buttons;"
+    "   },"
+    /* OP2 (from main, I9 step D5, 2026-12-05): touch: Synaptics S3320 over BLSP1 QUP2 I2C (iokit/Kernel/arm/OP2I2C.cpp)
+     * and the digitizer HID service it posts to (iokit/Kernel/arm/OP2Digitizer.cpp) */
+    "   {"
+    "     'IOClass'         = OP2Digitizer;"
+    "     'IOProviderClass' = IOResources;"
+    "     'IOMatchCategory' = OP2Digitizer;"
+    "   },"
+    "   {"
+    "     'IOClass'         = OP2I2C;"
+    "     'IOProviderClass' = IOPlatformDevice;"
+    "     'IONameMatch'     = ('i2c2', 'op2,i2c2');"
+    "     'IOProbeScore'    = 10000:32;"
+    "   },"
 #endif
     "   {"
     "     'IOClass'         = IOPanicPlatform;"
