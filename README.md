@@ -18,7 +18,7 @@ Photographed from the phone's screen during test boots (2026-12-03 to 12-05):
 | Boot, progress bar | Boot, Apple logo | iOS 15 Setup Assistant |
 |:---:|:---:|:---:|
 | <img src="docs/img-ios15-boot.jpg" width="240" alt="OnePlus 2 booting iOS 15: Apple logo and progress bar"> | <img src="docs/img-ios15-apple-logo.jpg" width="240" alt="OnePlus 2 booting iOS 15: Apple logo"> | <img src="docs/img-ios15-hello.jpg" width="240" alt="iOS 15 welcome screen on the OnePlus 2: hello, Press home to open"> |
-| the kernel's boot screen while launchd starts iOS 15 | still booting, after the progress bar | iOS 15's welcome screen, drawn by CoreAnimation at 1080×1920 |
+| the kernel's boot screen, here during iOS 15's data migration (a normal boot's bar is shorter) | still booting, after the progress bar | iOS 15's welcome screen, drawn by CoreAnimation at 1080×1920 |
 
 ---
 
