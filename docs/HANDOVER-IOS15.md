@@ -177,8 +177,16 @@ holds unreplayed transactions after a deadline reset (op2hfsw replays them first
 | 17:22 | + GPU kernel driver | 2 cores | 305 / 1887 / – | 26.4 | 0 | 0 | 0 | 57 |
 | 17:29 | + GPU start-up log replay | 2 cores | 308 / 995 / – | 11.5 (sleep cycle in min 2–3) | 0 | 0 | 0 | 59 |
 | 17:50 | **metal=2** (first GPU userland boot) | 2 cores | 0 / 0 / 0 (backboardd crashes ×28 in Metal) | 0 | – | – | – | – |
+| 20:20 | metal=2 + no pipeline library | 2 cores | 3 / 6 / 13 (GPU; 28/100 pipelines) | – | – | – | 0 crashes | 61 |
+| 20:56 | + op2mtl: unused attributes skipped, XR/BGR5A1 formats | 2 cores | 3 / 6 / 6 (GPU; 43/43 pipelines) | – | – | – | 0 crashes | 60 |
+| 21:05 | same, 600 s | 2 cores | 3 / 5 / 5, then **kernel panic at 295 s: iOS system sleep** (IOCPU.cpp:270) | – | – | – | 0 crashes | 62 |
+| 21:19 | + system sleep refused (kernel), 600 s | 2 cores | 5 / 5 / 5 … 5 at min 9 (backboardd idle) | – | – | – | 0 crashes | 64 |
+| 21:30 | + OP2Metal inherited-method trace | 2 cores | 3 / 6 / 12 (one thread at full CPU) | – | – | – | 0 crashes | 63 |
+| 21:36 | + periodic stack samples | 2 cores | 3 / 6 / 13 (t6 = Mesa shader compiler until ~210 s; 327 commits at 250 s) | – | – | – | 0 crashes | 64 |
+| 21:48 | same, 600 s | 2 cores | 3 / 5 / 12, **min 5: 1743, min 6: 2256** (GPU ~29 fps, 16 draws/frame, 0.3 ms GPU), then no new frames; screen kept the Apple logo + bar (presented surfaces read as empty) | ~29 (GPU) | – | – | 0 crashes | 65 |
 
-\* the boot progress screen (simple to draw), not the welcome screen. Frames are `presents`; the panel's own update
+\* the boot progress screen (simple to draw), not the welcome screen. From 20:20 on the frame columns are the TL line's
+`presents` counter as logged (it counts up through the boot: 2256 at min 6 = ~1730 frames in min 5). Frames are `presents`; the panel's own update
 rate (kicks) on the welcome screen is ~19–22/s.
 
 ---
@@ -229,6 +237,40 @@ rate (kicks) on the welcome screen is ~19–22/s.
    expected size, pad the new file to whole 4 KiB blocks, `adb push`, `dd of=/dev/block/bootdevice/by-name/userdata
    bs=4096 seek=<start> conv=notrunc`, then read the blocks back and compare sha256. The file size stays the same, so
    no metadata changes.
+   **Update 2026-12-05 20:20:** fixed. OP2Metal now answers `newPipelineLibraryWithFilePath:error:` with nil
+   (QuartzCore then builds its pipelines itself). Result (`metal=2`, log daily-20261205-202017): no backboardd
+   crash, "GPU rendering through op2mtl (FD430)", but only 28 of 100 pipelines build and 0–13 frames a minute
+   reach the panel (not yet at the welcome screen). Failures, all in `userland/op2mtl/op2mtl.c`:
+   * 54× `attribute N out of range`: the index is fine (< 16), so the AIR front end's `driver_location` is
+     ≥ PIPE_MAX_ATTRIBS for some attributes of iOS 15's shaders (`downsample_blur_vert_lph`, `std_vert0_lph`;
+     e.g. attributes 0 and 3 only). Check what the front end sets for iOS 15's AIR (newer metallib).
+   * 18× colour formats 550, 551, 554 and 4× texture format 43 missing from `pixel_format()`: find what these
+     iOS 15 MTLPixelFormat values are (Metal headers of the 15.5 SDK) and map them (XR formats → 8-bit BGRA
+     storage is an acceptable first step).
+   * Blit `copyFromTexture:…` and `generateMipmapsForTexture:` are unimplemented in OP2Metal.
+   op2mtl.c is built into op2mtl.dylib by `tools/mesa-ios15.sh`; write it into its 24 MiB slot as above.
+   **Update 2026-12-05 21:55 (later boots, table rows 20:56–21:48).** Those op2mtl failures are fixed (unused
+   attributes have `driver_location == ~0u` and are now skipped; formats 43 and 550–555 mapped, XR → 8-bit BGRA): all
+   43 pipelines build, no backboardd crash. Then:
+   * **iOS system sleep** at ~295 s panicked the kernel (`IOCPU.cpp:270 cpu_number() == master_cpu`, sleep ran on
+     CPU 1). Fixed in the kernel as on `main`: `IOPMrootDomain.cpp` refuses system sleep on MSM8994
+     (`gSleepDisabledFlag = 1`; boot-arg `syssleep=1` restores it). 300 s boots never reached that point.
+   * **Shader compiling takes ~4 minutes** (Mesa's ir3 compile queue, `create_initial_variants_async`, one thread at
+     full CPU until ~210 s; found with OP2Metal's periodic stack samples, symbolized with `nm` on
+     `out/mesa-ios15/build/src/gallium/drivers/freedreno/op2mtl.dylib`). After that the GPU renders at ~29 fps
+     (1743 presents in min 5, 16 draws/frame, 0.3 ms GPU per commit). Next: Mesa's shader disk cache (off:
+     `-Dshader-cache=disabled` in `tools/mesa-ios15.sh`, and our patch returns early in `ir3_disk_cache_init` on
+     Apple because there is no build id; the dylib's LC_UUID can stand in).
+   * **GPU frames were read as empty** and the screen kept the Apple logo and bar: `op2_fb_sample_nz_fast` (the
+     per-present "anything drawn?" check in OP2Framebuffer.cpp) read the surface through the cached mapping before
+     the copy's clean+invalidate, so it saw stale zeros and "preserved" the boot splash. Fixed: it cleans+invalidates
+     each sampled line first when `metal>=2`. **First boot with this fix: 21:52, result pending at the time of
+     writing.**
+   * No inherited Apple command-buffer method is called (OP2Metal's inherited-method trace: only device capability
+     queries), so nothing hidden in Apple's base classes holds frames back.
+   * Frames stopped after min 6 in the 21:48 boot (counter flat at 2256): check after the fix above; it may be the
+     display-sleep Home press or the empty-frame path.
+   The code for all of this is in `todo/` (not yet committed, see `todo/README.md`).
 2. **GPU core clock reads 0 MHz** (`measureCoreMHz`): the RBBM perf counter is probably not enabled; fix before
    quoting GPU performance.
 3. **Display-sleep answer without the Home press side effect** (grey welcome screen, freeze after the 2nd press):
@@ -258,7 +300,8 @@ pass), first `metal=2`. The bad ones were the Power-button wake and triple buffe
 ## 10. Repository and branches
 
 * `ios15` (this branch): pushed to GitHub, including OP2GPU's log replay, `tools/mesa-ios15.sh`, `tools/dsc15/` and
-  this handover (`f825f51`).
+  this handover. The GPU and sleep work of the evening of 2026-12-05 is not committed yet: it is in `todo/` (changed
+  files, a patch against the last commit and the kernel-backup copies).
 * `main`: the iOS 12 port; README tidied 2026-12-05 (Wi-Fi in `docs/WIFI.md`, Bluetooth/RTC in
   `docs/BLUETOOTH-AND-RTC.md`).
 * Not in git: `logs/` (logs, camera recordings and frames), `out/` build output, snapshots and userdata images,
