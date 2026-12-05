@@ -84,8 +84,9 @@ a full `fastboot flash userdata` (12.9 GB written to the eMMC), so it is done ra
 
 For small changes, `tools/op2hfsw.py` adds folders and files to the phone's volume in place over adb (TWRP):
 it replays the HFS journal exactly as the kernel would, inserts catalog records, marks the allocation bitmap,
-updates both volume headers and saves every block it overwrites (`undo`). `tools/op2hfs.py` overwrites existing
-files of the same size in place.
+updates both volume headers and saves every block it overwrites (`undo`). (`tools/op2hfs.py`, from `main`, overwrites
+same-size files in place but has the iOS 12 volume's catalog position built in, so it does not work on the iOS 15
+volume as it is.)
 
 ### Safety rules (the phone is hard to recover)
 
@@ -104,7 +105,8 @@ files of the same size in place.
   `iokit/Kernel/arm/OP2*.cpp` (framebuffer, surfaces, scaler, touch, buttons, CPU, GPU, key store...), the eMMC
   driver in `bsd/dev/op2_emmc.c`, the code-signing/sandbox stand-in in `bsd/kern/op2_amfi.c`, diagnostics in
   `osfmk/kern/op2_psnap.c`, `osfmk/kern/op2_prof.c`, `bsd/kern/op2_sectrace.c`.
-* [`xnu/xnu-4903.270.47/`](xnu/xnu-4903.270.47/) — the iOS 12 kernel from `main`, the source many drivers came from.
+* The iOS 12 kernel, the source many of these drivers came from, is not on this branch: it is on `main`, at
+  [`xnu/xnu-4903.270.47/`](https://github.com/Maziek123/ios-xnu-combo/tree/main/xnu/xnu-4903.270.47).
 * [`shim/`](shim/) — bare-metal boot shim between Qualcomm LK and XNU.
 * [`tools/`](tools/) — build, boot, log, image and test tools (`build-ios15*.sh`, `mkadt.py`, `mkop2root15.py`,
   `op2hfsw.py`, `snapshot.sh`, `camgrab/`).
