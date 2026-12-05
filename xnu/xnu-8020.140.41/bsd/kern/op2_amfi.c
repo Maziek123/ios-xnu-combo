@@ -51,6 +51,108 @@ struct amfi_dyld_policy_proc_args {
 
 static uint64_t op2_sandbox_seen;
 
+/*
+ * Sandbox call 4 (container path), 2026-12-05. libsystem_sandbox's sandbox_container_path_for_pid() and its
+ * audit-token twin pass { int64 pid; uint64 pidversion-or-0; user_addr_t buf; uint64 size; uint64 by_token }.
+ * PlugInKit's extension start (PKSubsystem) aborts unless it succeeds with a path longer than one character
+ * ("plugin has invalid sandbox or container: error 2 path ?"): every widget extension crash-looped on our ENOENT.
+ * No real sandbox assigns containers here, so an app extension (executable inside an .appex) asking about ITSELF
+ * gets its own home from its environment: CFFIXED_USER_HOME, else HOME, else /private/var/mobile. Everyone else
+ * still gets ENOENT (cfprefsd asks about its clients; a wrong answer there would move preferences).
+ */
+struct op2_sbx_container_args {
+	int64_t     pid;
+	uint64_t    pidversion;
+	user_addr_t buf;
+	uint64_t    size;
+	uint64_t    by_token;
+};
+
+/* the value of NAME= in the calling process's own environment, or NULL; *is_appex: its executable is in an .appex */
+static int
+op2_self_env(struct proc *p, char *out, size_t outsz, bool *is_appex)
+{
+	*is_appex = false;
+	out[0] = '\0';
+	uint32_t len = p->p_argslen;
+	if (len == 0 || len > 65536 || p->user_stack == 0) {
+		return ENOENT;
+	}
+	char *a = kalloc_data(len + 1, Z_WAITOK);
+	if (a == NULL) {
+		return ENOMEM;
+	}
+	int err = copyin(p->user_stack - len, a, len);
+	if (err != 0) {
+		kfree_data(a, len + 1);
+		return err;
+	}
+	a[len] = '\0';
+	/* exec path first (NUL padded), then argc strings, then the environment */
+	const char *cff = NULL, *home = NULL;
+	uint32_t i = 0;
+	for (const char *q = a; *q != '\0'; q++) {
+		if (strncmp(q, ".appex/", 7) == 0) {
+			*is_appex = true;
+			break;
+		}
+	}
+	while (i < len && a[i] != '\0') {
+		i++;
+	}
+	while (i < len && a[i] == '\0') {
+		i++;
+	}
+	int strings = 0;
+	while (i < len) {
+		const char *str = &a[i];
+		size_t sl = strnlen(str, len - i);
+		if (strings >= p->p_argc) {   /* past argv: environment */
+			if (strncmp(str, "CFFIXED_USER_HOME=", 18) == 0) {
+				cff = str + 18;
+			} else if (strncmp(str, "HOME=", 5) == 0) {
+				home = str + 5;
+			}
+		}
+		strings++;
+		i += (uint32_t)sl + 1;
+	}
+	const char *v = (cff != NULL && cff[0] != '\0') ? cff : (home != NULL && home[0] != '\0') ? home : "/private/var/mobile";
+	strlcpy(out, v, outsz);
+	kfree_data(a, len + 1);
+	return 0;
+}
+
+static int
+op2_sandbox_container_path(struct proc *p, user_addr_t arg)
+{
+	struct op2_sbx_container_args ka;
+	if (p == NULL || copyin(arg, &ka, sizeof(ka)) != 0) {
+		return ENOENT;
+	}
+	if (ka.pid != 0 && ka.pid != p->p_pid) {
+		return ENOENT;   /* about another process: unchanged */
+	}
+	char path[MAXPATHLEN];
+	bool appex = false;
+	if (op2_self_env(p, path, sizeof(path), &appex) != 0 || !appex) {
+		return ENOENT;
+	}
+	size_t n = strlen(path) + 1;
+	if (ka.buf == 0 || ka.size < n) {
+		return ERANGE;
+	}
+	int err = copyout(path, ka.buf, n);
+	static int logged;
+	if (logged < 20) {
+		logged++;
+		char name[32] = {0};
+		proc_name(p->p_pid, name, sizeof(name));
+		printf("OP2 Sandbox: container path for %s[%d]: %s (%d)\n", name, p->p_pid, path, err);
+	}
+	return err;
+}
+
 static int
 op2_mac_policy_syscall(struct proc *p, int call, user_addr_t arg)
 {
@@ -142,7 +244,8 @@ op2_mac_policy_syscall(struct proc *p, int call, user_addr_t arg)
 		}
 		return 0;
 	}
-	case 4:         /* container path (audit token / pid) */
+	case 4:         /* container path (audit token / pid): app extensions asking about themselves get their home */
+		return op2_sandbox_container_path(p, arg);
 	case 5:         /* extension issue */
 	case 6:         /* extension consume */
 	case 0x43:      /* container expected */

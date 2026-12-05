@@ -838,7 +838,9 @@ kern_work_interval_create(thread_t thread,
 			return KERN_FAILURE;
 		}
 		if (!task_is_app(creating_task)) {
-#if XNU_TARGET_OS_OSX
+#if XNU_TARGET_OS_OSX || defined(ARM64_BOARD_CONFIG_MSM8994)
+			/* OP2 (2026-12-05): the macOS soft-fail on the OnePlus 2 too. A hard failure here aborts UIKit
+			 * ("Failed to create work interval"); SpringBoard crashed on it. */
 			/*
 			 * Soft-fail the case of a non-app pretending to be an
 			 * app, by allowing it to press the buttons, but they're
@@ -854,7 +856,20 @@ kern_work_interval_create(thread_t thread,
 #endif /* XNU_TARGET_OS_OSX */
 		}
 		if (task_set_ca_client_wi(creating_task, true) == false) {
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+			/* OP2 (2026-12-05): a second CA_CLIENT work interval in the same task (UIKit making a new one before
+			 * the old one is freed) is accepted but ignored, as the non-app case on macOS, instead of failing:
+			 * SpringBoard aborted on it. The task keeps its first one; this one schedules nothing. */
+			create_flags |= WORK_INTERVAL_FLAG_IGNORED;
+			extern int proc_selfpid(void);
+			static int op2_wi_logged;
+			if (op2_wi_logged < 10) {
+				op2_wi_logged++;
+				printf("OP2 WI: second CA_CLIENT work interval in pid %d accepted as ignored\n", proc_selfpid());
+			}
+#else
 			return KERN_FAILURE;
+#endif
 		}
 	}
 

@@ -2166,6 +2166,43 @@ ipc_kmsg_send(
 #endif /* IMPORTANCE_TRACE */
 #endif /* IMPORTANCE_INHERITANCE */
 
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	/*
+	 * OP2 (2026-12-05): mediaserverd has no VAD (virtual audio device: no audio hardware, VirtualAudio.plugin parked
+	 * in HAL.op2-off), and AudioToolbox asserts (SIGTRAP, "Couldn't get the VAD to set the audio input property
+	 * listener") whenever a client adds a listener for kAudioSessionProperty_AudioInputAvailable ('aiav'): 22
+	 * crashes in one 5-minute boot. That request (ASObject MIG routine 54002, AudioSessionAddPropertyListener: 40
+	 * bytes, NDR, session id, property) gets its property rewritten to one mediaserverd does not know, so it answers
+	 * "unsupported property" ('pty?') as for any unknown property, and never looks up the VAD. Boot-arg op2aiav=0: off.
+	 */
+	{
+		mach_msg_header_t *h = kmsg->ikm_header;
+		if (h->msgh_id == 54002 && h->msgh_size == 40 + USER_HEADER_SIZE_DELTA &&
+		    !(h->msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
+			uint32_t *prop = (uint32_t *)((uintptr_t)(h + 1) + 12);
+			static int op2_aiav_on = -1;
+			if (op2_aiav_on < 0) {
+				int v = 1;
+				PE_parse_boot_argn("op2aiav", &v, sizeof(v));
+				op2_aiav_on = v;
+			}
+			if (op2_aiav_on && *prop == 0x61696176) {   /* 'aiav' */
+				*prop = 0x6f703278;                      /* 'op2x': not a property mediaserverd handles */
+				static int op2_aiav_logged;
+				if (op2_aiav_logged < 20) {
+					op2_aiav_logged++;
+					extern int proc_selfpid(void);
+					extern void proc_selfname(char *buf, int size);
+					char nm[32] = {0};
+					proc_selfname(nm, sizeof(nm));
+					printf("OP2 AUDIO: %s[%d] asked mediaserverd for 'aiav' listener: answered as unsupported\n",
+					    nm, proc_selfpid());
+				}
+			}
+		}
+	}
+#endif
+
 	/* don't allow the creation of a circular loop */
 	if (kmsg->ikm_header->msgh_bits & MACH_MSGH_BITS_CIRCULAR) {
 		ipc_kmsg_destroy(kmsg, IPC_KMSG_DESTROY_ALL);
