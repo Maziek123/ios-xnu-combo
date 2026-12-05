@@ -30,3 +30,15 @@
 # private: AI chat transcripts, session prompts (README "Repository layout")
 /history/
 /out/op2audio-ios15/
+# 2026-12-05: more build output and local files: tested boot images (tools/snapshot.sh), userdata images and their
+# dated copies, the file tool's test images, OP2Metal's iOS 15 build, the camera tools' compiled binaries, stray
+# npm files, Finder metadata
+/out/snapshots/
+/out/ios15-userdata*.dmg
+/out/hfstest/
+/out/op2metal-ios15/
+/out/package.json
+/out/package-lock.json
+/tools/camgrab/movframes
+/tools/camgrab/bands
+.DS_Store
