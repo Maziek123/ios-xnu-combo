@@ -11,6 +11,8 @@ everything else describes the current tree.
 | `docs/NEXT-PLAN.md` | What to work on next, in priority order |
 | `docs/USB-CONSOLE-PLAN.md` | USB serial → shell → Ethernet → SSH: design, findings, what works |
 | `docs/GPU-PLAN.md` | GPU bring-up (Metal on Adreno 430): history and next steps |
+| `docs/WIFI.md` | Wi-Fi (QCA6174 over PCIe): bring-up step by step, testing, choosing networks, firmware files |
+| `docs/BLUETOOTH-AND-RTC.md` | Bluetooth (same chip, over a UART) and the PM8994 clock (RTC) |
 | `docs/HOW-IT-BOOTS.md` | How the phone goes from TWRP to SpringBoard |
 | `docs/RESTORE.md` | How to recover the phone to a known state |
 | `docs/FOUNDATION-BENCH.md` | Measured performance baseline (CPU, memory, storage) |

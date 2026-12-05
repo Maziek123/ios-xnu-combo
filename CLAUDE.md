@@ -45,7 +45,7 @@ use printf/IOLog for anything you need to see. Kept log (bsd/dev/op2_keeplog.c):
 kern.op2keep put important lines in ramoops record zones 0-63 (TWRP layout read 2026-11-27: 1 MB at 0xac000000, 190 x 4 KB
 records, console 256 KB at 0xac0be000, ftrace 4 KB, pmsg 4 KB; outside iOS's RAM); the kernel writes the DBGC headers itself
 (none survive to iOS: the first version found none and kept nothing), safe from console floods; TWRP:
-/sys/fs/pstore/dmesg-ramoops-0, -1, ... in order (README "Testing a step"). Wi-Fi A_LOG/W_LOG, op2_wlan,
+/sys/fs/pstore/dmesg-ramoops-0, -1, ... in order (docs/WIFI.md "Testing a step"). Wi-Fi A_LOG/W_LOG, op2_wlan,
 OP2 SHELL and op2netd lines go there; op2keep=0 off. Boot-arg op2quiet (default ON, sleh.c op2_quiet()): NECP
 delegation refusals (dasd) and code-signing "allowing" page notes not logged at all; crashes one PROC_EXIT_CRASH line,
 3 per name; op2quiet=0 restores all.
@@ -72,7 +72,7 @@ delegation refusals (dasd) and code-signing "allowing" page notes not logged at 
   re-published every 15 s if configd loses it). Mac must NAT: pfctl anchor com.apple/op2nat (docs/SETUP.md 6).
   Test: /usr/local/bin/op2net example.com.
 - Wi-Fi (2026-11-26): QCA6174 on PCIe, ath10k ported in iokit/Kernel/arm/OP2Wifi.cpp + OP2Ath10k.cpp, boot-arg wifi=N
-  (each N runs all lower steps; README "Wi-Fi bring-up"). wifi=9 joins a WPA2 hotspot named in the gitignored
+  (each N runs all lower steps; docs/WIFI.md). wifi=9 joins a WPA2 hotspot named in the gitignored
   firmware/qca6174/wifi-network.txt (tools/gen-wifi-fw.py -> op2_wifi_net.h: name + PMK only) and runs the 4-way
   handshake (STEP 6 PASS on the phone); wifi=10 adds DHCP/ARP/ping through the keys (STEP 7 PASS). wifi=11 (step 8,
   2026-11-26, PASS on the phone: Safari loaded google.com over Wi-Fi, ~1 MB in the first minute): wl0 ifnet in bsd/dev/op2_wlan.c, sysctl net.op2wlan = lease, op2shell
@@ -148,7 +148,7 @@ delegation refusals (dasd) and code-signing "allowing" page notes not logged at 
   Spotlight extensions SIGABRT loop, occasional SpringBoard SIGSEGV, no RTC yet: the clock starts at a fixed date
   (OP2PlatformExpert.cpp sGMTBaseSec) + uptime. RTC = PM8994 SID 0 0x6000 (qcom,qpnp-rtc, write locked: RTC + saved
   offset, as Android). Step 1 PASSES (2026-11-28): OP2Battery.cpp reads it (CTRL +0x46, seconds +0x48) at start
-  and twice 30 s apart, "OP2 RTC:" lines + kept log; sets nothing; op2rtc=0 off. README "Clock (RTC)".
+  and twice 30 s apart, "OP2 RTC:" lines + kept log; sets nothing; op2rtc=0 off. docs/BLUETOOTH-AND-RTC.md "Clock (RTC)".
 - 2026-11-14..16 another agent injected lib_op2_springboard/lib_op2_app_fix into SpringBoard via the
   xpcd cache, patched SpringBoard, and made the slow bilinear downsampler + 1242x2208 carveout surfaces.
   All reverted 2026-11-17 (phone: stock SpringBoard, xpcd_cache = backup/rootfs/xpcd_cache.dylib.op2shell,
