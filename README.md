@@ -11,6 +11,15 @@ Wi-Fi bring-up) is on **`main`**; much of this branch's driver code was carried 
 
 The kernel tree is in this repository: `xnu/xnu-8020.140.41`. One clone is enough.
 
+## Screenshots
+
+Photographed from the phone's screen during test boots (2026-12-03 to 12-05):
+
+| Boot, progress bar | Boot, Apple logo | iOS 15 Setup Assistant |
+|:---:|:---:|:---:|
+| <img src="docs/img-ios15-boot.jpg" width="240" alt="OnePlus 2 booting iOS 15: Apple logo and progress bar"> | <img src="docs/img-ios15-apple-logo.jpg" width="240" alt="OnePlus 2 booting iOS 15: Apple logo"> | <img src="docs/img-ios15-hello.jpg" width="240" alt="iOS 15 welcome screen on the OnePlus 2: hello, Press home to open"> |
+| the kernel's boot screen while launchd starts iOS 15 | still booting, after the progress bar | iOS 15's welcome screen, drawn by CoreAnimation at 1080×1920 |
+
 ---
 
 ## Status (2026-12-05)
