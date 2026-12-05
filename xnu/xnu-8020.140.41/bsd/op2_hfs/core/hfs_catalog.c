@@ -3836,8 +3836,15 @@ getbsdattr(struct hfsmount *hfsmp, const struct HFSPlusCatalogFile *crp, struct 
 	} else {
 		attrp->ca_linkcount = 1;  /* may be overridden below */
 		attrp->ca_rdev = 0;
-		attrp->ca_uid = (bsd->ownerID == 501) ? 0 : bsd->ownerID;
-		attrp->ca_gid = (bsd->groupID == 501) ? 0 : bsd->groupID;
+		/*
+		 * ios15: owners as stored. main mapped 501 to root because its image was built without sudo (every file
+		 * owned by the Mac user, uid 501); that also turned everything the iOS user mobile (uid 501) creates into
+		 * root's, and iOS 15 runs securityd as _securityd and mobileactivationd as mobile, so they could not write
+		 * their own folders (keychain-2.db: EACCES, logs/daily-20261203-024629.log). tools/mkop2root15.py now
+		 * builds the image with sudo and keeps Apple's owners.
+		 */
+		attrp->ca_uid = bsd->ownerID;
+		attrp->ca_gid = bsd->groupID;
 		attrp->ca_flags = bsd->ownerFlags | (bsd->adminFlags << 16);
 		attrp->ca_mode = (mode_t)bsd->fileMode;
 		switch (attrp->ca_mode & S_IFMT) {
