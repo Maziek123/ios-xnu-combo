@@ -162,6 +162,7 @@ op2_trace(const char *fmt, ...)
 static struct { OP2MTL_CALLS(X) } M;
 #undef X
 static op2mtl_device *gMtl;   /* NULL: no GPU, the CPU stubs */
+static void *gMtlHandle;      /* op2mtl.dylib, opened RTLD_LOCAL: look its extra symbols up here */
 /*
  * op2mtl encodes straight into one Gallium context: a render pass must not interleave with another thread's
  * pass, nor a commit land in the middle of one. Held from renderCommandEncoder to endEncoding, and around
@@ -189,6 +190,7 @@ static void
 mtlOpen(void)
 {
 	void *h = dlopen("/usr/local/lib/op2mtl.dylib", RTLD_NOW | RTLD_LOCAL);
+	gMtlHandle = h;
 	if (!h) {
 		const char *e = dlerror();
 		op2_trace("G op2mtl not loaded (CPU stubs): %.80s", e ? e : "?");
@@ -1151,6 +1153,64 @@ textureOf(id self)
 {
 	void **slot = stateOf(self);
 	return slot ? (struct op2_texture *)*slot : NULL;
+}
+
+/*
+ * iOS 15: CoreAnimation renders into its own offscreen texture and blits the result into the display surface with
+ * copyFromTexture:...; this was unimplemented, so the display surfaces stayed black (2026-12-05: 3226 GPU frames,
+ * Apple logo kept on screen). GPU copy through op2mtl_texture_copy (resource_copy_region), else read + replace on
+ * the CPU.
+ */
+static bool (*gTexCopy)(op2mtl_texture *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, op2mtl_texture *, uint32_t,
+                        uint32_t, uint32_t);
+
+static void
+blitCopyTexture(__unused id self, __unused SEL _cmd, id src, unsigned long srcSlice, unsigned long srcLevel,
+                MTLOrigin srcOrigin, MTLSize size, id dst, unsigned long dstSlice, unsigned long dstLevel,
+                MTLOrigin dstOrigin)
+{
+	struct op2_texture *s = textureOf(src), *d = textureOf(dst);
+	static unsigned sLogged, sFailed;
+	(void)srcSlice; (void)dstSlice;
+	if (!s || !d || !s->gpu || !d->gpu || !size.width || !size.height) {
+		if (sFailed++ < 8)
+			op2_log(@"G blit copy skipped: texture not on the GPU (%p %p)", s ? s->gpu : NULL, d ? d->gpu : NULL);
+		return;
+	}
+	static int looked;
+	if (!looked) {
+		gTexCopy = gMtlHandle ? dlsym(gMtlHandle, "op2mtl_texture_copy") : NULL;
+		looked = 1;
+	}
+	bool ok = false;
+	if (gTexCopy)
+		ok = gTexCopy(s->gpu, (uint32_t)srcLevel, (uint32_t)srcOrigin.x, (uint32_t)srcOrigin.y, (uint32_t)size.width,
+		              (uint32_t)size.height, d->gpu, (uint32_t)dstLevel, (uint32_t)dstOrigin.x, (uint32_t)dstOrigin.y);
+	if (!ok) {
+		size_t bpr = (size_t)size.width * 8;   /* room for 8-byte pixels */
+		void *tmp = malloc(bpr * size.height);
+		if (tmp) {
+			ok = M.texture_read(s->gpu, (uint32_t)srcLevel, (uint32_t)srcOrigin.x, (uint32_t)srcOrigin.y,
+			                    (uint32_t)size.width, (uint32_t)size.height, tmp, bpr) &&
+			     M.texture_replace(d->gpu, (uint32_t)dstLevel, (uint32_t)dstOrigin.x, (uint32_t)dstOrigin.y,
+			                       (uint32_t)size.width, (uint32_t)size.height, tmp, bpr);
+			free(tmp);
+		}
+	}
+	if (sLogged++ < 6 || !ok)
+		op2_log(@"G blit copy %lux%lu fmt %lu -> %lu (%s): %s", (unsigned long)size.width, (unsigned long)size.height,
+		        (unsigned long)s->pixelFormat, (unsigned long)d->pixelFormat, gTexCopy ? "GPU" : "CPU",
+		        ok ? "ok" : M.last_error());
+}
+
+static void
+blitCopyTextureWhole(id self, SEL _cmd, id src, id dst)
+{
+	struct op2_texture *s = textureOf(src);
+	if (!s)
+		return;
+	blitCopyTexture(self, _cmd, src, 0, 0, (MTLOrigin){ 0, 0, 0 }, (MTLSize){ s->width, s->height, 1 }, dst, 0, 0,
+	                (MTLOrigin){ 0, 0, 0 });
 }
 
 static id
@@ -2665,6 +2725,20 @@ captureMaybe(unsigned commit)
 		unsigned hw = w / 2, hh = h / 2;
 		uint32_t *half = malloc((size_t)hw * hh * 4);
 		if (full && half && M.texture_read(t, 0, 0, 0, w, h, full, (size_t)w * 4)) {
+			/* 2026-12-05: the kernel reads the display surfaces as all zero; what does the GPU's own view hold? */
+			unsigned rgb = 0, alpha = 0;
+			uint32_t maxv = 0;
+			for (unsigned i = 0; i < w * h; i += 16) {
+				uint32_t v = full[i];
+				if (v & 0x00ffffff)
+					rgb++;
+				else if (v)
+					alpha++;
+				if ((v & 0x00ffffff) > maxv)
+					maxv = v & 0x00ffffff;
+			}
+			op2_trace("C capture view: commit %u %ux%u: rgb %u alpha-only %u of %u, max 0x%06x", commit, w, h, rgb,
+			          alpha, w * h / 16, maxv);
 			for (unsigned y = 0; y < hh; y++)
 				for (unsigned x = 0; x < hw; x++)
 					half[y * hw + x] = full[(y * 2) * w + x * 2];
@@ -3469,6 +3543,11 @@ registerOP2Metal(void)
 	if (gBlitEncoderClass) {
 		class_addMethod(gBlitEncoderClass, sel_registerName("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"), (IMP)blitCopyBuffer, "v@:@Q@QQ");
 		class_addMethod(gBlitEncoderClass, sel_registerName("fillBuffer:range:value:"), (IMP)blitFillBuffer, "v@:@{_NSRange=QQ}C");
+		class_addMethod(gBlitEncoderClass,
+		    sel_registerName("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"),
+		    (IMP)blitCopyTexture, "v@:@QQ{MTLOrigin=QQQ}{MTLSize=QQQ}@QQ{MTLOrigin=QQQ}");
+		class_addMethod(gBlitEncoderClass, sel_registerName("copyFromTexture:toTexture:"), (IMP)blitCopyTextureWhole,
+		    "v@:@@");
 		class_addMethod(gBlitEncoderClass, sel_registerName("endEncoding"), (IMP)blitEndEncoding, "v@:");
 		objc_registerClassPair(gBlitEncoderClass);
 	}

@@ -1446,6 +1446,23 @@ op2mtl_texture_read(op2mtl_texture *t, uint32_t level, uint32_t x, uint32_t y, u
    return src ? true : (fail("texture: could not be read back"), false);
 }
 
+OP2MTL_API bool
+op2mtl_texture_copy(op2mtl_texture *src, uint32_t src_level, uint32_t src_x, uint32_t src_y, uint32_t w, uint32_t h,
+                    op2mtl_texture *dst, uint32_t dst_level, uint32_t dst_x, uint32_t dst_y)
+{
+   if (!src || !dst || !w || !h)
+      return fail("texture copy: missing texture or empty region"), false;
+   if (util_format_get_blocksize(src->res->format) != util_format_get_blocksize(dst->res->format))
+      return fail("texture copy: block sizes differ (%s -> %s)", util_format_name(src->res->format),
+                  util_format_name(dst->res->format)), false;
+   op2mtl_device *dev = src->dev;
+   pthread_mutex_lock(&dev->lock);
+   struct pipe_box box = { .x = (int)src_x, .y = (int)src_y, .width = (int)w, .height = (int)h, .depth = 1 };
+   dev->pipe->resource_copy_region(dev->pipe, dst->res, dst_level, dst_x, dst_y, 0, src->res, src_level, &box);
+   pthread_mutex_unlock(&dev->lock);
+   return true;
+}
+
 OP2MTL_API void
 op2mtl_texture_free(op2mtl_texture *t)
 {
