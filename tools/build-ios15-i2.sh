@@ -13,8 +13,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # -enable_kprintf_spam: xnu-8020 DEVELOPMENT kernels drop kprintf without it. debug=0x8 (DB_KPRT) sends kprintf to
-# the console; startup_debug=1 prints each startup step; cpus=1 until the secondary-CPU entry is ported (I9).
-CMDLINE="-v debug=0x8 serial=3 -enable_kprintf_spam startup_debug=1 cpus=1 keepsyms=1 op2_deadline=${DEADLINE:-40}${RAMDISK:+ rd=md0}${EXTRA:+ $EXTRA}"
+# the console; startup_debug=1 prints each startup step; cpus=${CPUS:-1} (I9 D6: the secondary-CPU entry is ported; CPUS=2 to try).
+# KFLAGS (2026-12-05): the debug part, overridable for speed tests (KFLAGS="-v debug=0x8 serial=3 startup_debug=1"
+# drops kprintf: per-frame and per-call kernel traces stop costing CPU).
+KFLAGS="${KFLAGS:--v debug=0x8 serial=3 -enable_kprintf_spam startup_debug=1}"
+CMDLINE="$KFLAGS cpus=${CPUS:-1} keepsyms=1 op2_deadline=${DEADLINE:-40}${RAMDISK:+ rd=md0}${EXTRA:+ $EXTRA}"
 if [ ${#CMDLINE} -ge 250 ]; then
   echo "cmdline is ${#CMDLINE} bytes; the payload holds 255. Trim it." >&2; exit 1
 fi

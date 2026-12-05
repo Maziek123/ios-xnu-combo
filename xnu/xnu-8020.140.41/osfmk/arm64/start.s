@@ -279,6 +279,39 @@ LEXT(LowExceptionVectorBase)
 LEXT(bootstrap_instructions)
 
 #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) */
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	/* OP2 (I9 D6, 2026-12-05, from main's xnu-4903 start.s): the secondary-CPU entry iokit/Kernel/arm/OP2CPU.cpp
+	 * hands to PSCI CPU_ON. Interrupts off, SP_EL1, then the normal reset path (LowResetVectorBase). */
+	.align 2
+	.globl EXT(op2_secondary_entry)
+LEXT(op2_secondary_entry)
+	msr		DAIFSet, #0xf
+	msr		SPSel, #1
+	b		EXT(LowResetVectorBase)
+
+	/* AP mailbox scratch (boot-arg op2_apmailbox=1): MMU off, position-independent, no stack. Stores one magic to
+	 * the mailbox (PC-relative, slide-invariant) and sleeps; VBAR on a local trap, so any fault is contained. */
+	.align 2
+	.globl EXT(op2_ap_probe)
+LEXT(op2_ap_probe)
+	msr		DAIFSet, #0xf
+	msr		SPSel, #1
+	adr		x0, L_op2_ap_trap
+	msr		VBAR_EL1, x0
+	isb
+	adrp	x0, EXT(op2_ap_mailbox)@page
+	add		x0, x0, EXT(op2_ap_mailbox)@pageoff
+	mov		w1, #0xA9B1
+	movk	w1, #0xE001, lsl #16		/* magic 0xE001A9B1 */
+	str		w1, [x0]
+	dsb		sy
+L_op2_ap_sleep:
+	wfe
+	b		L_op2_ap_sleep
+L_op2_ap_trap:
+	wfe
+	b		L_op2_ap_trap
+#endif
 	.align 2
 	.globl EXT(resume_idle_cpu)
 LEXT(resume_idle_cpu)
@@ -295,6 +328,17 @@ LEXT(start_cpu)
 
 	.align 2
 start_cpu:
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	/* OP2 breadcrumb (main's B11): the reset path's x20 (boot args PA), x21 (cpu_data PA) and MPIDR. Register
+	 * stores only; OP2CPU.cpp logs them if the core does not come online (zero MPIDR: died before start_cpu). */
+	adrp	x9, EXT(op2_ap_crumbs)@page
+	add		x9, x9, EXT(op2_ap_crumbs)@pageoff
+	str		x20, [x9, #(0*8)]
+	str		x21, [x9, #(1*8)]
+	mrs		x10, MPIDR_EL1
+	str		x10, [x9, #(2*8)]
+	dsb		sy
+#endif
 #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
 	// This is done right away in reset vector for pre-KTRR devices
 	// Set low reset vector now that we are in the KTRR-free zone

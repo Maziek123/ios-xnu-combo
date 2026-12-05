@@ -832,3 +832,48 @@ pe_arm_init_timer(void *args)
 
 	return 1;
 }
+
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+/*
+ * OP2 (I9 D6, 2026-12-05, from main's xnu-4903): a secondary core's own (banked) GIC state: SGI 1 (cross-core
+ * signals) and the virtual timer PPI as Group 1, priority 0x80, enabled; its CPU interface on; its timer armed.
+ * Without it core 1 got no timer ticks and core 0's signals failed (first cpus=2 boot: "cpu_signal failed").
+ * Called from arm_init_cpu (osfmk/arm/arm_init.c) on every core but the boot one. Console-free (kprintf only):
+ * interrupts are off here.
+ */
+void op2_secondary_cpu_init(void);
+extern void op2_ramoops_ap_write(const char *s);
+
+void
+op2_secondary_cpu_init(void)
+{
+	if (op2_gic_dist_base != 0) {
+		volatile uint32_t *gicd = (volatile uint32_t *)op2_gic_dist_base;
+		gicd[0x0080 / 4] |= (1U << op2_vtimer_intid) | (1U << 1);
+		op2_ramoops_ap_write("APG1\n");
+		volatile uint8_t *priority = (volatile uint8_t *)(op2_gic_dist_base + 0x0400);
+		priority[op2_vtimer_intid] = 0x80;
+		priority[1] = 0x80;
+		op2_ramoops_ap_write("APG2\n");
+		gicd[0x0100 / 4] |= (1U << op2_vtimer_intid) | (1U << 1);
+		__asm__ volatile ("dmb sy" ::: "memory");
+		op2_ramoops_ap_write("APG3\n");
+	}
+	if (op2_gic_cpu_base != 0) {
+		volatile uint32_t *gicc = (volatile uint32_t *)op2_gic_cpu_base;
+		gicc[0x0004 / 4] = 0xf0;
+		gicc[0x0008 / 4] = 0;
+		gicc[0x0000 / 4] = 0xf;
+		__asm__ volatile ("dmb sy" ::: "memory");
+		op2_ramoops_ap_write("APG4\n");
+	}
+	uint32_t init_tick = (uint32_t)(gPEClockFrequencyInfo.timebase_frequency_hz / 100);
+	if (init_tick == 0) {
+		init_tick = 192000;
+	}
+	op2_vtimer_set_decrementer(init_tick);
+	op2_vtimer_enable();
+	op2_ramoops_ap_write("APG5\n");
+	kprintf("OP2: Secondary CPU %u initialized GICv2 and vtimer\n", cpu_number());
+}
+#endif

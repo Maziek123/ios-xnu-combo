@@ -14,6 +14,8 @@
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include "OP2CPU.h"
+/* I9 D6 (2026-12-05): op2_secondary_entry / op2_ap_probe are in osfmk/arm64/start.s now (from main). Boot with cpus=N. */
+#define OP2_AP_ENTRY_PORTED 1
 #include "OP2InterruptController.h"
 
 /* Minimal mirrors of osfmk/arm/cpu_data_internal.h layouts (that header is
@@ -420,7 +422,9 @@ op2_cpu_dump_status(void)
 void
 OP2CPU::initCPU(bool boot)
 {
-	IOLog("OP2CPU(%u): initCPU (boot=%d)\n", cpu_num, (int)boot);
+	/* ios15: kprintf, not IOLog: a secondary core runs this with interrupts disabled (slave_machine_init ->
+	 * PE_cpu_machine_init), where xnu-8020 panics on console output (2026-12-05: CPU 1's first line did) */
+	kprintf("OP2CPU(%u): initCPU (boot=%d)\n", cpu_num, (int)boot);
 	setCPUState(kIOCPUStateRunning);
 	__atomic_store_n(&cpu_initialized, 1, __ATOMIC_RELEASE);
 }
@@ -428,7 +432,7 @@ OP2CPU::initCPU(bool boot)
 void
 OP2CPU::quiesceCPU(void)
 {
-	IOLog("OP2CPU(%u): quiesceCPU\n", cpu_num);
+	kprintf("OP2CPU(%u): quiesceCPU\n", cpu_num);   /* interrupts disabled here too (idle/sleep path) */
 	setCPUState(kIOCPUStateStopped);
 }
 
@@ -599,7 +603,7 @@ OP2CPU::startCPU(vm_offset_t /*start_paddr*/, vm_offset_t /*arg_paddr*/)
 void
 OP2CPU::haltCPU(void)
 {
-	IOLog("OP2CPU(%u): haltCPU\n", cpu_num);
+	kprintf("OP2CPU(%u): haltCPU\n", cpu_num);   /* interrupts disabled here too */
 	setCPUState(kIOCPUStateStopped);
 }
 

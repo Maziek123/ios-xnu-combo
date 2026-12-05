@@ -682,6 +682,14 @@ arm_init_cpu(
 
 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
 
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	/* OP2 (I9 D6, from main): a secondary core's banked GIC + timer, after the thread is attached (cpu_number()) */
+	if (cpu_data_ptr != &BootCpuData) {
+		extern void op2_secondary_cpu_init(void);
+		op2_secondary_cpu_init();
+	}
+#endif
+
 #if HIBERNATION
 	if ((cpu_data_ptr == &BootCpuData) && (gIOHibernateState == kIOHibernateStateWakingFromHibernate)) {
 		// the "normal" S2R code captures wake_abstime too early, so on a hibernation resume we fix it up here

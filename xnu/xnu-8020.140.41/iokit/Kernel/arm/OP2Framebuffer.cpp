@@ -606,7 +606,6 @@ op2_cpu_set_throttle(int on)
  */
 static volatile uint64_t op2_ui_activity_abs;      /* last touch or Home press */
 static volatile uint32_t op2_ui_touches;           /* touch-downs and Home presses since boot */
-extern "C" int op2_respring(char *out, size_t n);
 extern "C" void op2_keep(const char *fmt, ...) __printflike(1, 2);
 
 extern "C" void op2_ui_activity(int press);
@@ -633,6 +632,7 @@ op2_gov_want_fast(uint64_t now)
 static void __attribute__((noreturn))
 op2_gov_thread(__unused void *param, __unused wait_result_t wr)
 {
+	/* iOS 15: op2_respring (bsd/kern/op2_shell_sync.c) is not ported; the watchdog only logs what it would do */
 	int freeze = 1;
 	PE_parse_boot_argn("op2freeze", &freeze, sizeof(freeze));
 	uint64_t tick, minute, s20, s60;
@@ -674,7 +674,7 @@ op2_gov_thread(__unused void *param, __unused wait_result_t wr)
 		    (lastFire == 0 || now - lastFire > s60)) {
 			char why[120];
 			lastFire = now;
-			(void)op2_respring(why, sizeof(why));
+			strlcpy(why, "no restart on iOS 15 (op2_respring not ported)", sizeof(why));
 			IOLog("OP2 FREEZE: no frame for 20 s with the display on and %u touches since: %s\n", since, why);
 			op2_keep("OP2 FREEZE: no frame for 20 s with the display on and %u touches since: %s", since, why);
 			touchesAtPresent = op2_ui_touches;
@@ -707,12 +707,16 @@ static void
 op2_cpu_boost(void)
 {
 	/*
-	 * ios15 (I9 D2): no boost, no governor. On main the thermal thread (op2_snapshot.c) clocks back down at 70 C; it is
-	 * not on the iOS 15 kernel yet, so the CPU stays at LK's clock (768 MHz, below the user's 800 MHz cap above 70 C).
-	 * op2_cpu_lock stays NULL, so op2_gov_start() does not start the governor either. Comes back with D6 (thermal).
+	 * iOS 15 (2026-12-05, user: "the clocks as in the android when cpu was doing work"): main's boost and idle governor,
+	 * on now that the thermal thread (op2_threaddump_start, end of this file) is ported: 1536 MHz at the stock TURBO
+	 * voltage while the UI is busy, LK's 768 MHz and voltage after 2 s idle and whenever the hottest TSENS sensor is at
+	 * 70 C or more. Boot-arg op2_cpuboost=0: LK's clock throughout, as before.
 	 */
-	IOLog("OP2 BOOST: off on iOS 15 until the thermal thread is ported (CPU at LK's clock)\n");
-	return;
+	extern int op2_therm_running;
+	if (!op2_therm_running) {
+		IOLog("OP2 BOOST: off: the thermal thread is not running (op2_therm=0 or TSENS not mapped)\n");
+		return;
+	}
 	uint32_t en = 1;
 	PE_parse_boot_argn("op2_cpuboost", &en, sizeof(en));
 	if (en == 0) {
@@ -2846,9 +2850,159 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
  *   op2_threaddump_start  main's deadline thread dump; the iOS 15 kernel has its own (op2_dump_all_threads).
  *   OP2GPU::getInstance   OP2GPU.cpp (GPU driver, later): none.
  */
+/*
+ * THERMAL (ported from main's osfmk/arm64/op2_snapshot.c, 2026-12-05). TSENS (msm8994: TYPE2 controller at 0xfc4a8000,
+ * 16 sensors, status 0x1044 + 4n: 10-bit code, VALID 0x4000; fuses at 0xfc4bc000 + 0xd0, reference
+ * drivers/thermal/msm8974-tsens.c tsens_calib_8994_sensors). Every 2 s: the hottest sensor. At op2_thot (default 70 C)
+ * or above the A53s drop to 768 MHz and LK's voltage (op2_cpu_set_throttle), back up at op2_thot - 10. At op2_tcrit
+ * (default 90 C) twice in a row: sync, panic -> reset to TWRP, whose kernel does thermal management. Reads only;
+ * the clock change is op2_cpu_set_throttle's. One line a minute: "OP2 THERM: max <t> C".
+ * Boot-args: op2_therm=0 off (and with it the boost), op2_thot, op2_tcrit.
+ */
+extern "C" void op2_fs_sync(void);
+extern "C" void op2_prof_start(void);
+static volatile uint32_t *op2_tsens, *op2_tsens_fuse;
+static int32_t op2_t_slope[16], op2_t_offset[16];   /* x1000, as the Linux driver */
+static int op2_t_calibrated;
+int op2_temp_max = -1000;                             /* last hottest reading, C */
+int op2_temp_throttled;
+int op2_therm_running;                                /* the boost waits for this */
+
+static const int32_t op2_t_dt_slope[16] = { 2901, 2846, 3200, 3200, 3200, 3200, 3200, 3200, 3200, 3200, 3200, 3200,
+	3200, 3200, 3200, 3200 };
+
+static void
+op2_tsens_calibrate(void)
+{
+	uint32_t d0 = op2_tsens_fuse[0xd0 / 4], d1 = op2_tsens_fuse[0xd4 / 4], d2 = op2_tsens_fuse[0xd8 / 4];
+	uint32_t redun = (op2_tsens_fuse[0x464 / 4] & 0xe0000000u) >> 29;
+	uint32_t mode = (d2 & 0x700000u) >> 20;
+	int32_t point[16], base0 = 0, base1 = 0;
+	if (redun != 3 && mode == 3) {
+		base0 = (int32_t)(d0 & 0x3ff);
+		base1 = (int32_t)((d0 & 0xffc00) >> 10);
+		point[0] = (d0 >> 20) & 0xf; point[1] = (d0 >> 24) & 0xf; point[2] = (d0 >> 28) & 0xf;
+		for (int i = 0; i < 8; i++) {
+			point[3 + i] = (d1 >> (4 * i)) & 0xf;
+		}
+		for (int i = 0; i < 5; i++) {
+			point[11 + i] = (d2 >> (4 * i)) & 0xf;
+		}
+		op2_t_calibrated = 1;
+	} else {
+		for (int i = 0; i < 16; i++) {
+			point[i] = 532;
+		}
+	}
+	for (int i = 0; i < 16; i++) {
+		op2_t_slope[i] = op2_t_calibrated ? (base1 - base0) * 1000 / 90 : op2_t_dt_slope[i];
+		if (op2_t_slope[i] <= 0) {
+			op2_t_slope[i] = op2_t_dt_slope[i];
+		}
+		op2_t_offset[i] = (base0 + point[i]) * 1000 - 30 * op2_t_slope[i];
+	}
+	IOLog("OP2 THERM: TSENS fuses %08x %08x %08x redun %u mode %u: %s (base %d/%d)\n", d0, d1, d2, redun, mode,
+	    op2_t_calibrated ? "two-point calibrated" : "uncalibrated defaults", base0, base1);
+}
+
+/* one sensor in C, or -1000 when it never reads valid */
+static int
+op2_tsens_read(int n)
+{
+	for (int tries = 0; tries < 3; tries++) {
+		uint32_t v = op2_tsens[(0x1044 + 4 * n) / 4];
+		if (v & 0x4000) {
+			int32_t code = (int32_t)(v & 0x3ff);
+			int32_t num = code * 1000 - op2_t_offset[n];
+			return (num >= 0 ? num + op2_t_slope[n] / 2 : num - op2_t_slope[n] / 2) / op2_t_slope[n];
+		}
+	}
+	return -1000;
+}
+
+static void __attribute__((noreturn))
+op2_thermal_thread(__unused void *param, __unused wait_result_t wr)
+{
+	uint32_t hot = 70, crit = 90;   /* user's cap: below 800 MHz at 70 C and above */
+	PE_parse_boot_argn("op2_thot", &hot, sizeof(hot));
+	PE_parse_boot_argn("op2_tcrit", &crit, sizeof(crit));
+	if (hot > 70) {
+		hot = 70;   /* never above the user's 70 C */
+	}
+	int crit_count = 0, peak = -1000;
+	for (uint32_t tick = 0;; tick++) {
+		int t[16], mx = -1000, valid = 0;
+		for (int i = 0; i < 16; i++) {
+			t[i] = op2_tsens_read(i);
+			if (t[i] > -1000) {
+				valid++;
+				if (t[i] > mx) {
+					mx = t[i];
+				}
+			}
+		}
+		op2_temp_max = mx;
+		if (mx > peak) {
+			peak = mx;
+		}
+		if (tick == 0 || (tick % 150) == 0) {   /* all sixteen at start and every 5 min */
+			IOLog("OP2 THERM: %d valid; C: %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", valid, t[0], t[1],
+			    t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15]);
+		}
+		if ((tick % 30) == 0) {   /* once a minute */
+			IOLog("OP2 THERM: max %d C (peak %d), %s, cpu ~%u MHz at last measure\n", mx, peak,
+			    op2_temp_throttled ? "THROTTLED to 768 MHz" : "not throttled", op2_cpu_mhz_now);
+		}
+		if (valid > 0 && mx > -40 && mx < 150) {   /* plausible readings only drive decisions */
+			if (!op2_temp_throttled && mx >= (int)hot) {
+				op2_temp_throttled = 1;
+				int mhz = op2_cpu_set_throttle(1);
+				IOLog("OP2 THERM: %d C >= %u: CPU throttled to ~%d MHz\n", mx, hot, mhz);
+			} else if (op2_temp_throttled && mx <= (int)hot - 10) {   /* 60 C with the default */
+				op2_temp_throttled = 0;
+				int mhz = op2_cpu_set_throttle(0);
+				IOLog("OP2 THERM: %d C: CPU back to ~%d MHz\n", mx, mhz);
+			}
+			crit_count = mx >= (int)crit ? crit_count + 1 : 0;
+			if (crit_count >= 2) {
+				IOLog("OP2 THERM: %d C >= %u twice: syncing and resetting to recovery\n", mx, crit);
+				op2_fs_sync();
+				IOSleep(2000);
+				panic("OP2: thermal cutoff at %d C\n", mx);
+			}
+		}
+		IOSleep(2000);
+	}
+}
+
+/* Was a stand-in on iOS 15 (main's deadline thread dump; this kernel has its own): now starts the thermal thread */
 extern "C" void
 op2_threaddump_start(void)
 {
+	static bool started;
+	if (started) {
+		return;
+	}
+	started = true;
+	op2_prof_start();   /* osfmk/kern/op2_prof.c: kernel profiler, one report a minute */
+	uint32_t therm = 1;
+	PE_parse_boot_argn("op2_therm", &therm, sizeof(therm));
+	if (!therm) {
+		IOLog("OP2 THERM: off (op2_therm=0): no boost either\n");
+		return;
+	}
+	op2_tsens = (volatile uint32_t *)ml_io_map(0xfc4a8000, 0x2000);
+	op2_tsens_fuse = (volatile uint32_t *)ml_io_map(0xfc4bc000, 0x1000);
+	if (!op2_tsens || !op2_tsens_fuse) {
+		IOLog("OP2 THERM: cannot map TSENS: no boost\n");
+		return;
+	}
+	op2_tsens_calibrate();
+	thread_t th;
+	if (kernel_thread_start(op2_thermal_thread, NULL, &th) == KERN_SUCCESS) {
+		thread_deallocate(th);
+		op2_therm_running = 1;
+	}
 }
 
 
