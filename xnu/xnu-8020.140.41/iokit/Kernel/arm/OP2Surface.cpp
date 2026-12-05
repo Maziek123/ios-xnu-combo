@@ -22,6 +22,26 @@
  * or looks it up; mappings are counted per client and dropped on release.
  */
 #include "OP2Surface.h"
+extern "C" void op2_psnap_ustack(const char *tag);
+uint64_t op2_surf_creates, op2_surf_create_fails;   /* read by OP2Framebuffer.cpp */
+/*
+ * Direct scanout of client surfaces (boot-arg op2fb_direct=1, 2026-12-04): CoreAnimation's 1080x1920 pages in the
+ * carveout, read by the panel directly. Default 0, as on iOS 12: client surfaces in normal memory, each frame copied
+ * into the framebuffer's own back buffer and flipped with the tear check, so the panel never reads a page
+ * CoreAnimation may be drawing into (direct scanout tore).
+ */
+extern "C" bool op2_fb_direct_scanout(void);
+extern "C" bool
+op2_fb_direct_scanout(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		int a = 0;
+		PE_parse_boot_argn("op2fb_direct", &a, sizeof(a));
+		v = (a == 1);
+	}
+	return v == 1;
+}
 
 #if defined(ARM64_BOARD_CONFIG_MSM8994)
 #include <IOKit/IOService.h>
@@ -147,11 +167,11 @@ OSDefineMetaClassAndStructors(OP2Surface, OSObject);
 /*
  * Phase 8 MDP5 Direct Scanout Carveout Allocator:
  * Slot 0 is reserved for AppleCLCD default surface (fPhys = 0x03400000).
- * Slots 1..2 (0x03c00000, 0x04800000) are dynamically assigned
+ * Slots 1..3 (0x03c00000, 0x04400000, 0x04c00000; 8 MiB each since 2026-12-04) are dynamically assigned
  * to full-screen client display surfaces (1080x1920 or 1242x2208) so the MDP5 hardware
  * can scan out directly via DMA without CPU memory copy.
  */
-static bool op2_carveout_used[OP2_CARVEOUT_MAX_SLOTS] = { true, false, false };
+static bool op2_carveout_used[OP2_CARVEOUT_MAX_SLOTS] = { true, false, false, false };
 static IOLock *op2_carveout_lock = NULL;
 
 uint64_t
@@ -1040,7 +1060,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 		/* 2026-11-16: panel-sized surfaces only. 1242x2208 in the (uncached) carveout made the CPU downsample read
 		 * uncached memory: ~183 ms a frame, the stutter, while op2fb_hwscale=0 keeps the hardware scaler unused.
 		 * Put 1242x2208 back here only together with a working MDP scaler path. */
-		if (s->width == 1080 && s->height == 1920 && s->allocSize <= OP2_CARVEOUT_SLOT_SIZE) {
+		if (op2_fb_direct_scanout() && s->width == 1080 && s->height == 1920 && s->allocSize <= OP2_CARVEOUT_SLOT_SIZE) {
 			carveout_phys = op2_carveout_alloc_slot(s->allocSize);
 		}
 
@@ -1051,6 +1071,14 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 				s->kernelMap = mem->map(kIOMapWriteCombineCache);
 				if (s->kernelMap != NULL) {
 					s->kernelBuffer = (void *)s->kernelMap->getVirtualAddress();
+					/*
+					 * 2026-12-04: zero-fill, as IOSurface memory always is. CoreAnimation skips drawing what
+					 * it assumes is already clear; stale carveout contents showed as grey/white blocks.
+					 */
+					if (s->kernelBuffer != NULL) {
+						bzero(s->kernelBuffer, s->allocSize);
+						__asm__ volatile ("dsb sy" ::: "memory");
+					}
 				}
 			}
 		} else if (op2_gpu_renders() &&
@@ -1189,7 +1217,15 @@ IOSurfaceRootUserClient::op2ExternalMethod(uint32_t selector, IOExternalMethodAr
 		return op2_struct_out(args, limits, sizeof(limits));
 	}
 	case kOP2SurfaceCreate:
-		return create(args);
+	{
+		/* D3 (2026-12-04): creates and failures, printed on OP2Framebuffer's per-minute TL line */
+		IOReturn cr = create(args);
+		op2_surf_creates++;
+		if (cr != kIOReturnSuccess) {
+			op2_surf_create_fails++;
+		}
+		return cr;
+	}
 	case kOP2SurfaceLock: {
 		uint32_t id = 0, options = 0;
 		if (args->structureInput != NULL && args->structureInputSize >= 8) {
@@ -1198,6 +1234,16 @@ IOSurfaceRootUserClient::op2ExternalMethod(uint32_t selector, IOExternalMethodAr
 		} else if (args->scalarInputCount >= 1) {
 			id = (uint32_t)args->scalarInput[0];
 			options = args->scalarInputCount >= 2 ? (uint32_t)args->scalarInput[1] : 0;
+		}
+		{
+			/* D3 (2026-12-04): who locks surfaces during backboardd's SwapBegin/SwapCancel loop */
+			static uint32_t sLocks;
+			sLocks++;
+			if (sLocks >= 300 && sLocks < 304) {
+				char tag[48];
+				snprintf(tag, sizeof(tag), "SurfLock id %u opt 0x%x", id, options);
+				op2_psnap_ustack(tag);
+			}
 		}
 		IOLockLock(fLock);
 		OP2SurfaceRef *ref = findRef(id, NULL);

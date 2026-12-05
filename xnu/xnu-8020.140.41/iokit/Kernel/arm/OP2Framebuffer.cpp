@@ -103,6 +103,33 @@ extern "C" int proc_selfpid(void);   /* presents since boot: "the UI is up" once
 #define OP2_UI_UP 150   /* boot: a few frames, then often 30-60 s without any while the lock screen loads (round 01:39) */
 static uint64_t op2_fb_kick_count = 0;
 static uint64_t op2_fb_present_count; /* moved up: vsyncFired timeline reads it */
+/*
+ * Display size reported to iOS (GetDisplaySize, selector 8; frame info). iOS 12 needed the iPhone 6 Plus Retina size
+ * 1242x2208 (CoreAnimation dropped its 1242x2208 surfaces otherwise) and the kernel scaled each frame down to the
+ * 1080x1920 panel. iOS 15's CoreAnimation already renders at 1080x1920 and the scaler then enlarged it to the
+ * 1242x2208 page (D3, 2026-12-04). Boot-arg op2dispsize=1: report the panel size, no scaling either way.
+ */
+static bool
+op2_fb_disp_native(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		int a = 0;
+		PE_parse_boot_argn("op2dispsize", &a, sizeof(a));
+		v = (a == 1);
+	}
+	return v == 1;
+}
+static uint64_t op2_fb_swap_count;
+extern "C" void op2_psnap_ustack(const char *tag);
+extern uint64_t op2_surf_creates, op2_surf_create_fails;
+extern "C" bool op2_fb_direct_scanout(void);
+extern uint32_t op2_hk_level, op2_hk_changes;   /* OP2Buttons.cpp: the chin Home key */
+extern uint32_t op2_digi_posts, op2_digi_backboardd;   /* OP2Digitizer.cpp: touch events queued, backboardd connected */
+extern uint64_t op2_scaler_transforms, op2_scaler_fails;
+static uint64_t op2_fb_begin_count;    /* SwapBegin calls (selector 4) */
+static uint64_t op2_fb_swapwait_busy;  /* SwapWait polls answered busy (page not released yet) */
+static uint64_t op2_fb_cancel_count;   /* SwapCancel calls (selector 52, iOS 15) */
 class AppleCLCD; /* fwd: full type below, before use */
 static AppleCLCD *op2_fb_instance = NULL; /* set in start(), for deadline dump */
 static uint32_t op2_fb_last_shown = 0;    /* mirror of present()'s sLastShown */
@@ -168,10 +195,24 @@ enum {
 };
 
 #define OP2_FB_SWAP_REC_SIZE          0x46c
+/*
+ * iOS 15 (2026-12-04, IOMobileFramebuffer.framework disassembly): the SwapEnd struct is 792 bytes; SwapBegin stores
+ * the swap id at +0x50 (iOS 12 code read +0x40, always 0 here, so SwapWait and the completed id never matched a real
+ * swap). Layer surface ids +0x54 + 4n and the enable mask +0x104 are the fallbacks present() already uses.
+ */
+#define OP2_FB_SWAP_ID_OFF            0x50
 #define OP2_FB_LAYERS                 4
 #define OP2_FB_NOTIFY_TYPES           8
 #define OP2_FB_NOTIFY_VSYNC           5
 #define OP2_FB_VSYNC_US               16667   /* 60 Hz */
+/*
+ * ios15: vsync tick period, boot-arg op2vsync_us (default 16667 = 60 Hz). backboardd redraws in software on every
+ * tick while it has vsync notifications on, which is almost always: at 60 Hz that took half of the one CPU
+ * (logs/daily-20261203-220952.log, OP2 PSNAP: backboardd 243 s of 483 s) and starved installd and lsd, so data
+ * migration crawled. op2vsync_us=100000 (10 Hz) gives that time back. Read in start().
+ */
+static uint32_t op2_fb_vsync_us = OP2_FB_VSYNC_US;
+static uint64_t op2_fb_ticks_min = 3600;      /* vsync ticks in a minute, for the TL timeline */
 #define OP2_FB_DOT_PITCH              401     /* ppi, 5.5" 1080x1920 */
 #define OP2_FB_FORMAT_BGRA            0x42475241
 #define OP2_FB_DEFAULT_PHYS           0x03401000ULL
@@ -277,6 +318,7 @@ public:
 	IOTimerEventSource *fPresentNow;
 	uint32_t            fLastSwapEndID;
 	uint32_t            fCompletedSwapID;
+	uint32_t            fShownSwapID;       /* swap on the panel now; released when the next one is shown */
 	bool                fSwapWaitEnabled;
 
 	/* 2026-11-17 flash fix: copy at swap time, flip+kick when the DSI
@@ -852,6 +894,72 @@ op2_fb_te_setup(volatile uint32_t *pp, volatile uint32_t *mmcc)
 	op2_fb_kick_ticks = 641280ULL;   /* 33.4 ms */
 }
 
+/*
+ * Backlight (2026-12-04, user's go-ahead): the panel stayed at the bootloader's level (very bright; a TWRP setting does
+ * not survive the bootloader). PMI8994 WLED on SPMI slave 3 (device tree qcom,leds@d800: ctrl 0xd800, sink 0xd900,
+ * strings 0 and 1). Per Linux qpnp-wled: string n's 12-bit brightness at sink + 0x40 + 0x10 n (LSB) / + 0x41 (MSB,
+ * 4 bits); takes effect after the sync register (sink + 0x47) is written 0x0F then 0x00. Only the brightness level is
+ * written; boot-arg op2bl=N (0..4095); without it the level is only read and logged. SPMI channel 0 as main's
+ * OP2Battery (arbiter core 0xFC4CF000 + 0x800).
+ */
+static volatile uint32_t *op2_bl_spmi;
+
+static bool
+op2_bl_spmi_cmd(uint32_t op, uint8_t sid, uint16_t addr, uint8_t *val)
+{
+	volatile uint32_t *ch = (volatile uint32_t *)((uintptr_t)op2_bl_spmi + 0x800);
+	if (op == 0) {
+		ch[0x10 / 4] = *val;   /* WDATA0 */
+	}
+	ch[0x00 / 4] = (op << 27) | (((uint32_t)sid & 0xF) << 20) | (((uint32_t)addr & 0xFFFF) << 4);   /* 1 byte */
+	for (uint32_t t = 0; t < 10000; t++) {
+		uint32_t st = ch[0x08 / 4];
+		if (st & 1) {
+			if (st & 0xe) {
+				return false;
+			}
+			if (op == 1) {
+				*val = (uint8_t)ch[0x18 / 4];
+			}
+			return true;
+		}
+		IODelay(1);
+	}
+	return false;
+}
+
+static void
+op2_backlight_setup(void)
+{
+	op2_bl_spmi = (volatile uint32_t *)ml_io_map(0xFC4CF000, 0x1000);
+	if (op2_bl_spmi == NULL) {
+		IOLog("OP2 BL: SPMI not mapped\n");
+		return;
+	}
+	const uint8_t sid = 3;
+	const uint16_t sink = 0xd900;
+	uint8_t lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
+	bool r = op2_bl_spmi_cmd(1, sid, sink + 0x40, &lo0) && op2_bl_spmi_cmd(1, sid, sink + 0x41, &hi0) &&
+	    op2_bl_spmi_cmd(1, sid, sink + 0x50, &lo1) && op2_bl_spmi_cmd(1, sid, sink + 0x51, &hi1);
+	IOLog("OP2 BL: WLED brightness now string0 %u string1 %u (of 4095)%s\n", ((hi0 & 0xf) << 8) | lo0,
+	    ((hi1 & 0xf) << 8) | lo1, r ? "" : " (SPMI read failed)");
+	uint32_t want = 0;
+	if (!r || !PE_parse_boot_argn("op2bl", &want, sizeof(want))) {
+		return;
+	}
+	if (want > 4095) {
+		want = 4095;
+	}
+	uint8_t lo = (uint8_t)(want & 0xff), hi = (uint8_t)((want >> 8) & 0x0f), syn = 0x0f, zero = 0;
+	bool w = op2_bl_spmi_cmd(0, sid, sink + 0x40, &lo) && op2_bl_spmi_cmd(0, sid, sink + 0x41, &hi) &&
+	    op2_bl_spmi_cmd(0, sid, sink + 0x50, &lo) && op2_bl_spmi_cmd(0, sid, sink + 0x51, &hi) &&
+	    op2_bl_spmi_cmd(0, sid, sink + 0x47, &syn) && op2_bl_spmi_cmd(0, sid, sink + 0x47, &zero);
+	uint8_t c0 = 0, c1 = 0;
+	op2_bl_spmi_cmd(1, sid, sink + 0x40, &c0);
+	op2_bl_spmi_cmd(1, sid, sink + 0x41, &c1);
+	IOLog("OP2 BL: set %u (op2bl): %s, string0 reads %u\n", want, w ? "ok" : "SPMI write failed", ((c1 & 0xf) << 8) | c0);
+}
+
 bool
 AppleCLCD::start(IOService *provider)
 {
@@ -956,6 +1064,7 @@ AppleCLCD::start(IOService *provider)
 		    fDsi0[0x00 / 4], fDsi0[0x04 / 4], fDsi0[0x3c / 4], fDsi0[0x80 / 4], fDsi0[0x84 / 4]);
 	}
 	op2_fb_te_setup(fMdpPP, mmcc);
+	op2_backlight_setup();
 
 	fActivePipe = NULL;
 	fPipeFlushBit = 0;
@@ -1049,13 +1158,25 @@ AppleCLCD::start(IOService *provider)
 		IOLog("OP2 FB: no vsync timer\n");
 		return false;
 	}
+	uint32_t vus = OP2_FB_VSYNC_US;
+	if (PE_parse_boot_argn("op2vsync_us", &vus, sizeof(vus)) && vus >= 4000 && vus <= 1000000) {
+		op2_fb_vsync_us = vus;
+	}
+	op2_fb_ticks_min = 60000000ULL / op2_fb_vsync_us;
+	IOLog("OP2 FB: vsync every %u us (%u Hz)\n", op2_fb_vsync_us, 1000000 / op2_fb_vsync_us);
 	uint32_t hz = 60;
 	PE_parse_boot_argn("op2fb_hz", &hz, sizeof(hz));
 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
-	int cui = 1;
+	/*
+	 * iOS 15 (2026-12-04): off by default. The iOS 12 GPU-less fallback sampled the frame, its bottom half and, when
+	 * those looked black, every other surface on each present (uncached carveout reads): with 1080x1920 pages at
+	 * ~33 frames/s that was most of kernel_task's ~55 % CPU. iOS 15's render server composites everything itself.
+	 * op2fb_client_ui=1 restores it.
+	 */
+	int cui = 0;
 	PE_parse_boot_argn("op2fb_client_ui", &cui, sizeof(cui));
 	fClientUI = (cui != 0);
-	fVsync->setTimeoutUS(OP2_FB_VSYNC_US);
+	fVsync->setTimeoutUS(op2_fb_vsync_us);
 
 	IOLog("OP2 FB: fPixels=0x%lx fPhys=0x%llx %ux%u stride=%u\n",
 	    (unsigned long)fPixels, fPhys, fWidth, fHeight, fRowBytes);
@@ -1205,15 +1326,22 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	AppleCLCD *fb = (AppleCLCD *)owner;
 	uint64_t now = mach_absolute_time();
 	uint64_t count = ++fb->fVsyncCount;
+	/*
+	 * iOS 15 CoreAnimation (CA::WindowServer::IOMFBServer::vsync_callback, 2026-12-04 disassembly) takes three
+	 * 64-bit values (count, timestamp, interval) and computes the next vsync as timestamp + interval. With interval 0
+	 * it began and cancelled a swap on every tick (~3000 SwapBegin+SwapCancel a minute, backboardd ~60 % CPU).
+	 * Interval = the vsync period in mach ticks (19.2 MHz).
+	 */
+	uint64_t interval = ((uint64_t)op2_fb_vsync_us * 192) / 10;
 	uint64_t values[6] = {
 		(uint32_t)count, (uint32_t)(count >> 32),
 		(uint32_t)now, (uint32_t)(now >> 32),
-		0, 0,
+		(uint32_t)interval, (uint32_t)(interval >> 32),
 	};
 
 	/* 60s display timeline: WHEN does the panel go black (timer vs event).
 	 * ~20 lines/run; survives the ring. */
-	if ((count % 3600) == 0 && op2_fb_instance != NULL &&
+	if ((count % op2_fb_ticks_min) == 0 && op2_fb_instance != NULL &&
 	    op2_fb_instance->fPixels != 0) {
 		uint32_t tl_nz = 0, tl_n = 0;
 		const uint32_t *px = (const uint32_t *)op2_fb_instance->fPixels;
@@ -1225,9 +1353,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			}
 			tl_n++;
 		}
-		IOLog("OP2 FB TL min%llu: presents=%llu kicks=%llu shown=%u panel_nz=%u\n",
-		    count / 3600, op2_fb_present_count, op2_fb_kick_count,
-		    op2_fb_last_shown, tl_nz);
+		IOLog("OP2 FB TL min%llu: presents=%llu kicks=%llu shown=%u panel_nz=%u begins=%llu ends=%llu cancels=%llu surf_creates=%llu fails=%llu xforms=%llu xfails=%llu busy=%llu te=%d homekey=%u/%u touch=%u/%u\n",
+		    count / op2_fb_ticks_min, op2_fb_present_count, op2_fb_kick_count,
+		    op2_fb_last_shown, tl_nz, op2_fb_begin_count, op2_fb_swap_count, op2_fb_cancel_count,
+		    op2_surf_creates, op2_surf_create_fails, op2_scaler_transforms, op2_scaler_fails, op2_fb_swapwait_busy, (int)op2_fb_te_on, op2_hk_level, op2_hk_changes, op2_digi_backboardd, op2_digi_posts);
 	}
 
 	/* Animate authentic Apple boot progress bar smoothly until real userland UI takes over */
@@ -1262,7 +1391,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	}
 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
 	IOLockUnlock(fb->fLock);
-	sender->setTimeoutUS(OP2_FB_VSYNC_US);
+	sender->setTimeoutUS(op2_fb_vsync_us);
 	if (flush) {
 		fb->presentPending();   /* safety net; SwapEnd normally presents at once */
 	}
@@ -1277,6 +1406,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  * screen, nothing else. At most once every 3 s. After unlocking, Auto-Lock "Never" means no requests at all.
  */
 extern "C" void op2_home_button_post(uint32_t down);   /* OP2Digitizer.cpp */
+extern "C" void op2_power_button_post(uint32_t down);  /* OP2Buttons.cpp: the display-sleep answer */
 static thread_call_t op2_fb_nosleep_call;
 static uint64_t op2_fb_nosleep_last;
 static uint32_t op2_fb_nosleep_count;
@@ -1287,6 +1417,11 @@ op2_fb_nosleep_run(__unused thread_call_param_t a, __unused thread_call_param_t 
 	if (!op2_fb_ios_off) {
 		return;   /* iOS woke by itself (a touch, a Home press) */
 	}
+	/*
+	 * Home again (2026-12-05). Power was tried: two Power presses brought up iOS's "slide to power off / Medical ID /
+	 * Emergency SOS" screen (taken as a held button) and then "Enter passcode" (snapshot 20261205-154400-power-wake-BAD).
+	 * A Home press greys Setup's Hello screen but is otherwise harmless.
+	 */
 	op2_home_button_post(1);
 	IOSleep(80);
 	op2_home_button_post(0);
@@ -1385,7 +1520,7 @@ AppleCLCD::presentPending(void)
 	}
 
 	uint32_t swapID = 0;
-	memcpy(&swapID, rec + 0x40, 4);
+	memcpy(&swapID, rec + OP2_FB_SWAP_ID_OFF, 4);
 	uint64_t t0 = mach_absolute_time();
 	fEarlyCopy = early;
 	fEarlyRejected = false;
@@ -1484,6 +1619,38 @@ get32(const uint8_t *p, uint32_t off)
  * Tells "userland renders blanks" apart from "kernel copies the wrong
  * memory". Fully bounds-checked; safe for any userland-created surface.
  */
+static uint32_t op2_fb_sample_nz(OP2Surface *s, uint32_t cap);
+
+/*
+ * Cheap version for the per-present "is anything drawn" check (2026-12-04): every 32nd pixel of every 32nd row,
+ * stops after cap hits. At most ~2040 reads of a 1080x1920 frame (op2_fb_sample_nz: up to 32400, uncached).
+ */
+static uint32_t
+op2_fb_sample_nz_fast(OP2Surface *s, uint32_t cap)
+{
+	uint32_t nz = 0;
+	if (s == NULL) {
+		return 0;
+	}
+	uintptr_t psrc = s->kernelAddress();
+	uint32_t pbpe = s->bytesPerElement ? s->bytesPerElement : 4;
+	if (psrc == 0 || pbpe != 4 || s->memory == NULL ||
+	    s->width == 0 || s->height == 0 ||
+	    (uint64_t)s->bytesPerRow < (uint64_t)s->width * 4 ||
+	    (uint64_t)s->offset + (uint64_t)s->height * s->bytesPerRow > s->memory->getLength()) {
+		return 0;
+	}
+	for (uint32_t y = 0; y < s->height; y += 32) {
+		const uint32_t *row = (const uint32_t *)(psrc + s->offset + (uint64_t)y * s->bytesPerRow);
+		for (uint32_t x = 0; x < s->width; x += 32) {
+			if ((row[x] & 0x00ffffff) != 0 && ++nz >= cap) {
+				return nz;
+			}
+		}
+	}
+	return nz;
+}
+
 static uint32_t
 op2_fb_sample_nz(OP2Surface *s, uint32_t cap)
 {
@@ -1544,7 +1711,6 @@ op2_fb_sample_nz_bottom(OP2Surface *s, uint32_t cap)
 	return nz;
 }
 
-static uint64_t op2_fb_swap_count;
 static uint64_t op2_fb_present_no_target;
 static uint64_t op2_fb_direct_cur;   /* pipe SRC0 set by direct scanout, 0 = copy mode */
 
@@ -1556,9 +1722,9 @@ AppleCLCD::swap(const uint8_t *rec)
 {
 	op2_fb_swap_count++;
 	if (op2_fb_swap_count <= 8 || (op2_fb_swap_count % 100) == 0) {
-		IOLog("OP2 FB: swap %llu (id40=%u, s44=%u, maskC8=0x%x)\n",
-		    op2_fb_swap_count, get32(rec, 0x40),
-		    get32(rec, 0x44), get32(rec, 0xc8));
+		IOLog("OP2 FB: swap %llu (id50=%u, s54=%u, mask104=0x%x)\n",
+		    op2_fb_swap_count, get32(rec, OP2_FB_SWAP_ID_OFF),
+		    get32(rec, 0x54), get32(rec, 0x104));
 	}
 	if (op2_fb_swap_count <= 10 || (op2_fb_swap_count % 30) == 0) {
 		setProperty("OP2SwapCount", op2_fb_swap_count, 64);
@@ -1567,7 +1733,7 @@ AppleCLCD::swap(const uint8_t *rec)
 	IOLockLock(fLock);
 	memcpy(fPending, rec, OP2_FB_SWAP_REC_SIZE);
 	fDirty = true;
-	fLastSwapEndID = get32(rec, 0x40);
+	fLastSwapEndID = get32(rec, OP2_FB_SWAP_ID_OFF);
 	IOLockUnlock(fLock);
 	if (fPresentNow != NULL && fFlushTicks <= 1) {
 		fPresentNow->setTimeoutUS(1);
@@ -1890,7 +2056,7 @@ AppleCLCD::present(const uint8_t *rec)
 		}
 	}
 
-	uint32_t shown_nz = op2_fb_sample_nz(s, 5000);
+	uint32_t shown_nz = op2_fb_sample_nz_fast(s, 64);
 	op2_fb_last_nz = shown_nz;
 
 	if (pc <= 10 || (pc % 30) == 0) {
@@ -1909,7 +2075,7 @@ AppleCLCD::present(const uint8_t *rec)
 	 * Legit frames are almost never empty across the entire bottom half, so
 	 * log every occurrence (rate-limited) for correlation with on-screen flashes.
 	 */
-	if (shown_nz > 0 && s->width >= fWidth && s->height >= fHeight) {
+	if (shown_nz > 0 && s->width >= fWidth && s->height >= fHeight && (pc % 30) == 0) {   /* every 30th: uncached scan */
 		uint32_t bottom_nz = op2_fb_sample_nz_bottom(s, 64);
 		if (bottom_nz == 0) {
 			static uint32_t sHalfBlackLog = 0;
@@ -1957,7 +2123,7 @@ AppleCLCD::present(const uint8_t *rec)
 	bool directOK = direct_phys >= OP2_CARVEOUT_BASE &&
 	    (direct_phys + s->offset + (uint64_t)s->bytesPerRow * s->height) <= (OP2_CARVEOUT_BASE + OP2_CARVEOUT_SIZE) &&
 	    segLen >= (uint64_t)s->bytesPerRow * s->height &&
-	    s->width == fWidth && s->height == fHeight && fActivePipe != NULL;
+	    s->width == fWidth && s->height == fHeight && fActivePipe != NULL && op2_fb_direct_scanout();
 	if (fEarlyCopy) {
 		/* Early copy is only safe into the back buffer: full frames with
 		 * double buffering, never direct scanout (the panel would read the
@@ -2465,6 +2631,10 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
 		outCount = 1;
 		break;
 	case kOP2FBSwapBegin:
+		op2_fb_begin_count++;
+		if (op2_fb_begin_count <= 2 || (op2_fb_begin_count % 1500) == 1) {
+			op2_psnap_ustack("SwapBegin");
+		}
 		IOLockLock(fFB->fLock);
 		out[0] = ++fFB->fSwapID;
 		IOLockUnlock(fFB->fLock);
@@ -2488,6 +2658,9 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
 			}
 			op2_fb_pid_frames++;
 		}
+		if (op2_fb_swap_count < 3 || (op2_fb_swap_count % 20) == 19) {
+			op2_psnap_ustack("SwapEnd");   /* D3: the path that does reach SwapEnd */
+		}
 		fFB->swap(rec);
 		break;
 	}
@@ -2501,8 +2674,8 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
 		 * Reporting 1242x2208 matches native n56ap display geometry and
 		 * prevents CoreAnimation from dropping [1242x2208] render surfaces.
 		 */
-		out[0] = 1242;
-		out[1] = 2208;
+		out[0] = op2_fb_disp_native() ? fFB->fWidth : 1242;
+		out[1] = op2_fb_disp_native() ? fFB->fHeight : 2208;
 		outCount = 2;
 		break;
 	case kOP2FBRequestPowerChange:
@@ -2550,12 +2723,12 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
 		outCount = 1;
 		if (args->structureOutput != NULL && args->structureOutputSize >= 64) {
 			uint32_t *fi = (uint32_t *)args->structureOutput;
-			fi[0] = 1242;                 /* Retina logical display width */
-			fi[1] = 2208;                 /* Retina logical display height */
+			fi[0] = op2_fb_disp_native() ? fFB->fWidth : 1242;    /* display width (Retina 1242 unless op2dispsize=1) */
+			fi[1] = op2_fb_disp_native() ? fFB->fHeight : 2208;   /* display height */
 			fi[2] = 60;                   /* refresh rate 60 Hz */
 			fi[3] = 0;                    /* flags */
 			fi[4] = OP2_FB_FORMAT_BGRA;   /* format */
-			fi[5] = 1242 * 4;             /* 4968 */
+			fi[5] = fi[0] * 4;            /* 4968 (Retina) or 4320 (panel) */
 		}
 		break;
 	case kOP2FBChangeFrameInfo:
@@ -2601,24 +2774,42 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
 		if (!fFB->fSwapWaitEnabled || want == 0) {
 			break;
 		}
+		/*
+		 * iOS 15 CoreAnimation polls each page with SwapWait(id, 0x8000000x) and treats any non-zero result as
+		 * "still in use" (IOMFBDisplay::finish_update / can_update_, 2026-12-04). Answer busy while the swap is
+		 * not released; a blocking wait (bit 31 clear) waits up to 50 ms and reports a timeout instead of success.
+		 */
 		uint32_t w = (uint32_t)want;
+		bool poll = args->scalarInputCount >= 2 && (args->scalarInput[1] & 0x80000000ULL) != 0;
 		IOLockLock(fFB->fLock);
 		int32_t ahead = (int32_t)(fFB->fLastSwapEndID - w);
 		if (ahead >= 0 && ahead < 16 && (int32_t)(w - fFB->fCompletedSwapID) > 0) {
-			uint64_t deadline = 0;
-			clock_interval_to_deadline(50, kMillisecondScale, &deadline);
-			op2_fb_swapwait_waits++;
-			while ((int32_t)(w - fFB->fCompletedSwapID) > 0) {
-				if (IOLockSleepDeadline(fFB->fLock, &fFB->fCompletedSwapID,
-				    deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
-					op2_fb_swapwait_timeouts++;
-					break;
+			/* 2026-12-04: answering busy here (with a one-frame-late release) froze the welcome screen: reverted */
+			if (poll) {
+				op2_fb_swapwait_busy++;
+			} else {
+				uint64_t deadline = 0;
+				clock_interval_to_deadline(50, kMillisecondScale, &deadline);
+				op2_fb_swapwait_waits++;
+				while ((int32_t)(w - fFB->fCompletedSwapID) > 0) {
+					if (IOLockSleepDeadline(fFB->fLock, &fFB->fCompletedSwapID,
+					    deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+						op2_fb_swapwait_timeouts++;
+						break;
+					}
 				}
 			}
 		}
 		IOLockUnlock(fFB->fLock);
 		break;
 	}
+	case 52:   /* iOS 15 IOMobileFramebufferSwapCancel(token): nothing queued to drop, counted only */
+		op2_fb_cancel_count++;
+		/* who cancels: backboardd's stack for the first 4 and every 1500th (D3, 2026-12-04) */
+		if (op2_fb_cancel_count <= 4 || (op2_fb_cancel_count % 1500) == 0) {
+			op2_psnap_ustack("SwapCancel");
+		}
+		break;
 	default:
 		break;
 	}
@@ -2659,6 +2850,7 @@ extern "C" void
 op2_threaddump_start(void)
 {
 }
+
 
 /* OP2GPU.cpp (GPU driver) is not ported: no instance, so AGXAccelerator::newUserClient answers kIOReturnNotReady */
 OP2GPU *

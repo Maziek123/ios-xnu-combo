@@ -106,6 +106,12 @@ const char * gIOKernelConfigTables =
     "     'IONameMatch'     = ('i2c2', 'op2,i2c2');"
     "     'IOProbeScore'    = 10000:32;"
     "   },"
+    /* OP2 (from main, I9 step D3, 2026-12-04): IOSurfaceAccelerator scaler (iokit/Kernel/arm/OP2Scaler.cpp) */
+    "   {"
+    "     'IOClass'         = AppleM2ScalerCSCDriver;"
+    "     'IOProviderClass' = IOResources;"
+    "     'IOMatchCategory' = AppleM2ScalerCSCDriver;"
+    "   },"
 #endif
     "   {"
     "     'IOClass'         = IOPanicPlatform;"

@@ -70,8 +70,15 @@ OP2Surface *op2_surface_create_physical(uint64_t phys, uint32_t width,
 #define OP2_CARVEOUT_BASE             0x03400000ULL
 #define OP2_CARVEOUT_SIZE             (34ULL << 20) /* 34 MiB reserved by LK (up to 0x05600000) */
 #define OP2_CARVEOUT_SLOT0_SIZE       (8ULL << 20)  /* 8 MiB for AppleCLCD::fSurface (1080x1920) */
-#define OP2_CARVEOUT_SLOT_SIZE        (12ULL << 20) /* 12 MiB per display buffer slot (1242x2208 = 11.3 MiB) */
-#define OP2_CARVEOUT_MAX_SLOTS        3             /* Slot 0 (fSurface), Slot 1, Slot 2 */
+/*
+ * 2026-12-04 (iOS 15, D3): 8 MiB slots (a 1080x1920 surface, stride 4352, is 7.97 MiB). 1242x2208 surfaces never go
+ * in the carveout (OP2Surface.cpp, since 2026-11-16), so 12 MiB slots only left one slot for client surfaces after
+ * the framebuffer's back buffer: one of CoreAnimation's two display pages was copied (~23 ms) on every present.
+ * Four slots: 0 fSurface (0x3400000), 1 back buffer (0x3c00000), 2 and 3 client pages (0x4400000, 0x4c00000);
+ * ends at 0x5400000, inside LK's window (0x5600000).
+ */
+#define OP2_CARVEOUT_SLOT_SIZE        (8ULL << 20)
+#define OP2_CARVEOUT_MAX_SLOTS        4
 
 uint64_t op2_carveout_alloc_slot(uint32_t size);
 void op2_carveout_free_slot(uint64_t phys);
