@@ -1,7 +1,8 @@
 # OnePlus 2 iOS port: context for Claude Code
 
 Read first: docs/AUDIT-2026-11-11.md (what was wrong + fixes), docs/GPU-PLAN.md (next work).
-docs/HANDOVER_KNOWLEDGE_BASE.md is the PREVIOUS agent's handover: useful facts, but several
+iOS 15 (branch ios15): docs/HANDOVER-IOS15.md is the current handover.
+docs/HANDOVER_KNOWLEDGE_BASE.md is the PREVIOUS agent's iOS 12 handover: useful facts, but several
 claims were wrong ("0 crashes", "verified" milestones driven by a scripted fake user).
 
 ## State 2026-11-29 (first session on the Mac; build: Ventura 13.6 + Xcode 10.3, MacPorts clang-15/llvm-15 for the shim)

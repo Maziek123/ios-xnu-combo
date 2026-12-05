@@ -1,5 +1,29 @@
 # Master Knowledge Base & Engineering Handover: iOS 12.5.7 on OnePlus 2 (MSM8994)
 
+> [!IMPORTANT]
+> **Read this first (note added 2026-12-05).** This is the *previous agent's* handover for the **iOS 12** port
+> (xnu-4903), written 2026-11-11. For iOS 15 (this branch) the current handover is
+> [HANDOVER-IOS15.md](HANDOVER-IOS15.md). Its section 11 lists the facts from here that still hold on iOS 15.
+> These facts are still useful: the hardware and memory map, the boot chain and shim, starting cores through SCM,
+> the partitions, the Device-memory `dc zva` trap and the cpbitmap format.
+>
+> These claims were wrong or are out of date:
+> * The "verified" milestones, "0 crashes" and "0 failures" were partly produced by a scripted fake user
+>   (see [AUDIT-2026-11-11.md](AUDIT-2026-11-11.md)). Check any figure before relying on it.
+> * The SpringBoard and shared-cache binary patches (section 10) are not used. Later SpringBoard injections and
+>   patches were reverted on 2026-11-17. Do not bring them back: fix things in the kernel or in configuration.
+> * `metal=0` is not the end state. On `main`, `metal=3` later composited the lock and home screens on the Adreno
+>   (docs/GPU-PLAN.md). On iOS 15, `metal=2` currently crashes inside Apple's Metal framework.
+> * The 1242×2208 surfaces, the downsampler and "0 ms direct scanout" are iOS 12 only. iOS 15 draws at 1080×1920
+>   (`op2dispsize=1`), and direct scanout turned out slower than the copy path there.
+> * The "broken buttons" rule describes the original test unit. A phone with working buttons behaves normally;
+>   the BCB cookie and deadline rules still apply.
+> * "Never flash": this meant the `boot` partition, and it still does. Flashing userdata is a separate, deliberate
+>   step taken only on the user's decision (it was done once, for iOS 15, on 2026-12-05).
+> * The command-line length limit comes from the shim's 256-byte payload field (`shim/loader.c`), not from XNU.
+>   The iOS 15 image script refuses 250 bytes or more.
+> * Partition sizes and `mmcblk0pNN` numbers are as read at the time. Use the `by-name` paths.
+
 **Target Hardware:** OnePlus 2 (`oneplus2` / `ONE A2003`), Qualcomm Snapdragon 810 v2.1 (`MSM8994`), Adreno 430, 4 GB LPDDR4, 64 GB eMMC 5.0  
 **Host Environment:** macOS on Apple Silicon arm64, Xcode 10.3 toolchain at `$HOME/xcode-10.3`
 (override: `XCODE_ROOT`; see `tools/env.sh` and `docs/SETUP.md`), Homebrew LLVM (`clang`, `ld.lld`,

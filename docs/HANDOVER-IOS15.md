@@ -3,6 +3,8 @@
 Everything a person or an agent needs to pick this up: what works, how a round works, every tool, the rules, the
 measured results, what failed and why, and what is next. Short README: [../README.md](../README.md). Plans:
 [IOS15-PLAN.md](IOS15-PLAN.md), [IOS15-MILESTONES.md](IOS15-MILESTONES.md), [IOS15-I9-PLAN.md](IOS15-I9-PLAN.md).
+The older iOS 12 handover, [HANDOVER_KNOWLEDGE_BASE.md](HANDOVER_KNOWLEDGE_BASE.md), was written by an earlier agent
+and has some wrong claims; section 11 here lists what from it still holds.
 
 ---
 
@@ -255,10 +257,45 @@ pass), first `metal=2`. The bad ones were the Power-button wake and triple buffe
 
 ## 10. Repository and branches
 
-* `ios15` (this branch): pushed to GitHub up to `b67cbbd` (README screenshots and caption). Uncommitted at the time
-  of writing: OP2GPU's log replay, `tools/mesa-ios15.sh`, `tools/dsc15/`, this handover.
+* `ios15` (this branch): pushed to GitHub, including OP2GPU's log replay, `tools/mesa-ios15.sh`, `tools/dsc15/` and
+  this handover (`f825f51`).
 * `main`: the iOS 12 port; README tidied 2026-12-05 (Wi-Fi in `docs/WIFI.md`, Bluetooth/RTC in
   `docs/BLUETOOTH-AND-RTC.md`).
 * Not in git: `logs/` (logs, camera recordings and frames), `out/` build output, snapshots and userdata images,
   `reference/` (the hakios checkout, see the README's credits), Apple's IPSW and a TWRP image (get your own).
 * `.gitignore` covers snapshots, userdata image copies, test images, camera binaries and `.DS_Store`.
+
+---
+
+## 11. What still holds from the iOS 12 knowledge base
+
+[HANDOVER_KNOWLEDGE_BASE.md](HANDOVER_KNOWLEDGE_BASE.md) is the previous agent's iOS 12 handover. A note at its top
+lists its wrong and outdated claims. These parts still apply to iOS 15:
+
+* **Hardware** (its section 2.1): MSM8994 v2.1, 4× A53 (MPIDR 0x0–0x3) and 4× A57 (0x100–0x103; never started),
+  Adreno 430, 4 GB LPDDR4, GICv2 (distributor 0xf9000000, CPU interface 0xf9002000), generic timer at 19.2 MHz,
+  touch on I2C bus 4 (0xf9927000, address 0x20).
+* **Memory map** (2.2): the reserved regions below 0x10200000 (TrustZone, modem, peripherals, QSEE) must never be
+  touched. ramoops is at 0xac000000 (1 MB) and MMIO from 0xf8000000.
+* **Device memory and `dc zva`** (2.3): `bzero` uses `dc zva`, which faults on Device-nGnRnE memory (ESR 0x96000061).
+  Never back surfaces or general buffers with memory mapped as Device; use cached or write-combined DRAM.
+* **Boot chain** (3): LK → `shim/` (watchdog off, unpacks the OP2XNU01 payload from the ramdisk, places XNU at
+  0x10200000+, builds boot_args and the ADT) → XNU. The payload's command line is a 256-byte field
+  (`shim/loader.c`), which is why `build-ios15-i2.sh` refuses 250 bytes or more.
+* **Secondary cores** (4.2): MSM8994's TrustZone has no PSCI `CPU_ON`. Cores are started through SCM calls (boot
+  address, then the ACC power-up sequence). On iOS 15 this is in `OP2CPU.cpp` and `osfmk/arm64/start.s`.
+* **Partitions** (5.1): `boot` is never written, `recovery` is TWRP, `misc` holds the BCB cookie
+  (`boot-recovery\0`, 14 bytes) and `userdata` is the iOS root. Use the `/dev/block/bootdevice/by-name/` paths;
+  the `mmcblk0pNN` numbers and sizes there are as read at the time.
+* **The Home/consumer button rule** (8.2): only backboardd may register the buttons' notification port. Otherwise a
+  SpringBoard restart takes Home presses away.
+* **Wallpaper `.cpbitmap` format** (9.1): pixels, then a 28-byte trailer ending in magic 0xdcb543a2. It was worked out
+  for iOS 12's AppSupport and has not been checked on iOS 15.
+* **Crash causes worth checking first on iOS 15** (10): a missing serial number in MobileGestalt (ADT
+  `serial-number` and similar, from `tools/mkadt.py`); a nil audio routing context in ControlCenter's now-playing
+  module; `IOGLESBundleName` missing from the registry (libGFXShared); a missing `MediaLibrary.sqlitedb`; jetsam
+  limits on daemons.
+
+Not to take from it: the SpringBoard and shared-cache binary patches, the 1242×2208 display path and downsampler,
+`metal=0` as the goal, the iOS 12 build commands (`build-xnu.sh`, `mkop2root.py`, `run-phase8.py`) and its
+"verified" figures.
