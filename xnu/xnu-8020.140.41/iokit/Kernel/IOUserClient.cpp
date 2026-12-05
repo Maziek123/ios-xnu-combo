@@ -2599,6 +2599,103 @@ is_io_service_match_property_table_bin(
 	return internal_io_service_match_property_table(service, matching, matchingCnt, matches);
 }
 
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+/*
+ * OnePlus 2 IOKit trace (ported from the iOS 12 tree): matching, notifications, registry paths, property reads and
+ * opens made by the processes named in boot-arg op2iolog (comma separated, default "installd"; "-" turns it off) are
+ * printed as "IOK name[pid] T s: ...". Each distinct line once (a polling loop cannot use up the budget; no lock: one
+ * CPU, a race only repeats a line), at most 400 lines per boot. Read-only. 2026-12-04: installd's app scan waits inside MobileGestalt; this shows what it asks for.
+ */
+#include <pexpert/pexpert.h>
+static char op2_iolog_names[128];
+static int op2_iolog_parsed;
+static uint32_t op2_iolog_lines;
+static uint32_t op2_iolog_seen[512];
+static uint32_t op2_iolog_nseen;
+
+static bool
+op2_iolog(char *name, size_t len)
+{
+	if (!op2_iolog_parsed) {
+		if (!PE_parse_boot_argn("op2iolog", op2_iolog_names, sizeof(op2_iolog_names))) {
+			strlcpy(op2_iolog_names, "installd", sizeof(op2_iolog_names));
+		}
+		op2_iolog_parsed = 1;
+	}
+	if (op2_iolog_lines >= 400) {
+		return false;
+	}
+	proc_selfname(name, (int)len);
+	size_t n = strlen(name);
+	for (const char *t = op2_iolog_names; *t;) {
+		const char *end = strchr(t, ',');
+		size_t tl = end ? (size_t)(end - t) : strlen(t);
+		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
+			return true;
+		}
+		if (!end) {
+			break;
+		}
+		t = end + 1;
+	}
+	return false;
+}
+
+static void op2_iok(const char *name, const char *fmt, ...) __printflike(2, 3);
+
+static void
+op2_iok(const char *name, const char *fmt, ...)
+{
+	char line[300];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	uint32_t h = 2166136261u;
+	for (const char *c = name; *c; c++) {
+		h = (h ^ (uint8_t)*c) * 16777619u;
+	}
+	for (const char *c = line; *c; c++) {
+		h = (h ^ (uint8_t)*c) * 16777619u;
+	}
+	bool fresh = true;
+	for (uint32_t i = 0; i < op2_iolog_nseen; i++) {
+		if (op2_iolog_seen[i] == h) {
+			fresh = false;
+			break;
+		}
+	}
+	if (fresh && op2_iolog_nseen < 512) {
+		op2_iolog_seen[op2_iolog_nseen++] = h;
+	}
+	if (fresh && op2_iolog_lines < 400) {
+		op2_iolog_lines++;
+	} else {
+		fresh = false;
+	}
+	if (!fresh) {
+		return;
+	}
+	uint64_t ms = mach_absolute_time() / 19200;
+	IOLog("IOK %s[%d] %llu.%03llu s: %s\n", name, proc_selfpid(), ms / 1000, ms % 1000, line);
+	if (op2_iolog_lines == 400) {
+		IOLog("IOK: 400 lines, no more this boot\n");
+	}
+}
+
+static void
+op2_iolog_dict(const char *name, const char *what, OSObject *dict, const char *result)
+{
+	OSSerialize *ser = OSSerialize::withCapacity(256);
+	const char *text = "?";
+	if (ser != NULL && dict != NULL && dict->serialize(ser)) {
+		text = ser->text();
+	}
+	op2_iok(name, "%s %.220s -> %s", what, text, result);
+	OSSafeReleaseNULL(ser);
+}
+#endif
+
 static kern_return_t
 internal_io_service_get_matching_services(
 	mach_port_t master_port,
@@ -2619,7 +2716,23 @@ internal_io_service_get_matching_services(
 
 	if ((dict = OSDynamicCast( OSDictionary, obj))) {
 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
-		*existing = IOUserIterator::withIterator(IOService::getMatchingServices( dict ));
+		OSIterator *found = IOService::getMatchingServices( dict );
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+		char sname[32];
+		if (op2_iolog(sname, sizeof(sname))) {
+			unsigned int count = 0;
+			if (found != NULL) {
+				while (found->getNextObject() != NULL) {
+					count++;
+				}
+				found->reset();
+			}
+			char res[16];
+			snprintf(res, sizeof(res), "%u found", count);
+			op2_iolog_dict(sname, "matching", dict, res);
+		}
+#endif
+		*existing = IOUserIterator::withIterator(found);
 		kr = kIOReturnSuccess;
 	} else {
 		kr = kIOReturnBadArgument;
@@ -2704,6 +2817,13 @@ internal_io_service_get_matching_service(
 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
 		*service = IOService::copyMatchingService( dict );
 		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+		char sname[32];
+		if (op2_iolog(sname, sizeof(sname))) {
+			op2_iolog_dict(sname, "matching1", dict,
+			    *service ? (*service)->getMetaClass()->getClassName() : "none");
+		}
+#endif
 	} else {
 		kr = kIOReturnBadArgument;
 	}
@@ -2841,6 +2961,14 @@ internal_io_service_add_notification(
 		} else {
 			err = kIOReturnUnsupported;
 		}
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+		{
+			char sname[32];
+			if (op2_iolog(sname, sizeof(sname))) {
+				op2_iolog_dict(sname, notification_type, dict, err == kIOReturnSuccess ? "waiting" : "refused");
+			}
+		}
+#endif
 	} while (false);
 
 	if ((kIOReturnSuccess != err) && userNotify) {
@@ -3288,6 +3416,14 @@ is_io_registry_entry_from_path(
 		OSSafeReleaseNULL(matching);
 		OSSafeReleaseNULL(objects[1]);
 	}
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	{
+		char sname[32];
+		if (op2_iolog(sname, sizeof(sname))) {
+			op2_iok(sname, "path %.200s -> %s", path, entry ? entry->getMetaClass()->getClassName() : "none");
+		}
+	}
+#endif
 
 	*registry_entry = entry;
 
@@ -3341,6 +3477,12 @@ is_io_registry_entry_from_path_ool(
 	if ((KERN_SUCCESS == err) && (KERN_SUCCESS == res)) {
 		entry = IORegistryEntry::fromPath(cpath);
 		res = entry ? kIOReturnSuccess : kIOReturnNotFound;
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+		char sname[32];
+		if (op2_iolog(sname, sizeof(sname))) {
+			op2_iok(sname, "path %.200s -> %s", cpath, entry ? entry->getMetaClass()->getClassName() : "none");
+		}
+#endif
 	}
 
 	if (map_data) {
@@ -3871,6 +4013,9 @@ is_io_registry_entry_get_property_bin_buf(
 	if (!sym) {
 		return kIOReturnNoMemory;
 	}
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	const char *op2_cls = entry->getMetaClass()->getClassName();
+#endif
 
 	err = kIOReturnNotFound;
 	if (gIORegistryEntryPropertyKeysKey == sym) {
@@ -3905,6 +4050,15 @@ is_io_registry_entry_get_property_bin_buf(
 	}
 
 	sym->release();
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	{
+		char sname[32];
+		if (op2_iolog(sname, sizeof(sname))) {
+			op2_iok(sname, "property %s of %s%s -> %s", property_name, op2_cls,
+			    (options & kIORegistryIterateRecursively) ? " (recursive)" : "", obj ? "found" : "none");
+		}
+	}
+#endif
 	if (!obj) {
 		return err;
 	}
@@ -4224,6 +4378,14 @@ is_io_service_open_extended(
 
 		res = service->newUserClient( owningTask, (void *) owningTask,
 		    connect_type, propertiesDict, &client );
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+		{
+			char sname[32];
+			if (op2_iolog(sname, sizeof(sname))) {
+				op2_iok(sname, "open %s type %u -> 0x%x", service->getMetaClass()->getClassName(), connect_type, res);
+			}
+		}
+#endif
 
 		if (propertiesDict) {
 			propertiesDict->release();

@@ -1782,6 +1782,49 @@ struct execsw {
  *	<ex_imgact>:???			[anything an imgact can return]
  *	EDEADLK				Process is being terminated
  */
+/*
+ * ios15 (OnePlus 2): boot-arg op2noexec=name1,name2 refuses to start programs with those file names (EPERM, logged
+ * 10 times at most). A test switch: which daemon makes another fail, without changing the root filesystem.
+ * First use: op2noexec=callservicesd (mediaserverd stops in AudioToolbox, "Couldn't get the VAD to set the audio
+ * input property listener", once callservicesd runs).
+ */
+static bool
+op2_noexec_refused(const char *path)
+{
+	static char list[128];
+	static int state;        /* 0 = not read, 1 = list set, 2 = none */
+	static int logged;
+	if (state == 0) {
+		state = PE_parse_boot_argn("op2noexec", list, sizeof(list)) && list[0] != '\0' ? 1 : 2;
+	}
+	if (state != 1 || path == NULL) {
+		return false;
+	}
+	const char *base = path;
+	for (const char *c = path; *c != '\0'; c++) {
+		if (*c == '/') {
+			base = c + 1;
+		}
+	}
+	size_t blen = strlen(base);
+	const char *item = list;
+	while (*item != '\0') {
+		const char *end = item;
+		while (*end != '\0' && *end != ',') {
+			end++;
+		}
+		if ((size_t)(end - item) == blen && blen > 0 && strncmp(item, base, blen) == 0) {
+			if (logged < 10) {
+				logged++;
+				printf("OP2 NOEXEC: refused %s (op2noexec)\n", path);
+			}
+			return true;
+		}
+		item = (*end == ',') ? end + 1 : end;
+	}
+	return false;
+}
+
 static int
 exec_activate_image(struct image_params *imgp)
 {
@@ -1801,6 +1844,10 @@ exec_activate_image(struct image_params *imgp)
 
 	error = exec_save_path(imgp, imgp->ip_user_fname, imgp->ip_seg, &excpath);
 	if (error) {
+		goto bad_notrans;
+	}
+	if (op2_noexec_refused(excpath)) {
+		error = EPERM;
 		goto bad_notrans;
 	}
 

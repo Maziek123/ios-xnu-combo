@@ -1444,6 +1444,8 @@ op2_presync_thread(__unused void *param, __unused wait_result_t wr)
 	/* returning from a kernel thread's entry terminates it */
 }
 
+void op2_psnap_start(void);
+
 static void
 op2_presync_start(void)
 {
@@ -1464,6 +1466,7 @@ static int op2_emmc_init(void)
 		op2_emmc_writable = 1;
 		printf("OP2 eMMC: write support ENABLED for partition \"%s\"\n", want);
 		op2_presync_start();
+		op2_psnap_start();     /* osfmk/kern/op2_psnap.c: process snapshot before the deadline */
 	}
 
 	op2_emmc.regs = ml_io_map(SDHC_REG_BASE, 0x200);

@@ -43,6 +43,7 @@ extern void dtrace_systrace_syscall_return(unsigned short, int, int *);
 
 extern void
 unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * proc);
+void op2_sectrace_syscall(struct proc *p, struct uthread *ut, int code, int error);
 
 static int      arm_get_syscall_args(uthread_t, struct arm_saved_state *, const struct sysent *);
 static int      arm_get_u32_syscall_args(uthread_t, arm_saved_state32_t *, const struct sysent *);
@@ -186,6 +187,10 @@ unix_syscall(
 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+	if (error != 0) {
+		/* ios15: failing calls of securityd / mobileactivationd (bsd/kern/op2_sectrace.c, op2sectrace=0 off) */
+		op2_sectrace_syscall(proc, uthread, code, error);
+	}
 
 #if CONFIG_MACF
 skip_syscall:
@@ -269,6 +274,10 @@ unix_syscall_return(int error)
 #endif /* DEBUG || DEVELOPMENT */
 
 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+	if (error != 0) {
+		/* ios15: failing calls of securityd / mobileactivationd (bsd/kern/op2_sectrace.c, op2sectrace=0 off) */
+		op2_sectrace_syscall(proc, uthread, code, error);
+	}
 
 	/*
 	 * Get index into sysent table
