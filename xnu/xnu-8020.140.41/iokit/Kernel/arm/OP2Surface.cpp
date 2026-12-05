@@ -1531,19 +1531,5 @@ IOSurfaceRootUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 in
 	*targetP = this;
 	return &op2_surface_traps[index];
 }
-/*
- * ios15: main's OP2GPU.cpp (GPU memory pool) is not ported. OP2Surface only asks the pool with boot-arg metal >= 2
- * (op2_gpu_renders); without a GPU it never does. "No pool" keeps that path closed if it is ever reached.
- */
-extern "C" bool
-op2_gpu_pool_take(__unused uint64_t bytes, __unused IOMemoryDescriptor **desc, __unused void **kaddr,
-    __unused uint64_t *off, __unused uint64_t *len)
-{
-	return false;
-}
-
-extern "C" void
-op2_gpu_pool_give(__unused uint64_t off, __unused uint64_t len)
-{
-}
+/* the GPU memory pool (op2_gpu_pool_take/give) is in OP2GPU.cpp, ported 2026-12-05 */
 #endif /* ARM64_BOARD_CONFIG_MSM8994 */

@@ -2848,7 +2848,7 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
  * ios15 (I9 D2): stand-ins for main's functions this file calls whose files are not on the iOS 15 kernel yet.
  *   op2_home_button_post  now in OP2Buttons.cpp (Home button, 2026-12-04).
  *   op2_threaddump_start  main's deadline thread dump; the iOS 15 kernel has its own (op2_dump_all_threads).
- *   OP2GPU::getInstance   OP2GPU.cpp (GPU driver, later): none.
+ *   OP2GPU::getInstance   now the real one in OP2GPU.cpp (ported 2026-12-05).
  */
 /*
  * THERMAL (ported from main's osfmk/arm64/op2_snapshot.c, 2026-12-05). TSENS (msm8994: TYPE2 controller at 0xfc4a8000,
@@ -3005,11 +3005,4 @@ op2_threaddump_start(void)
 	}
 }
 
-
-/* OP2GPU.cpp (GPU driver) is not ported: no instance, so AGXAccelerator::newUserClient answers kIOReturnNotReady */
-OP2GPU *
-OP2GPU::getInstance(void)
-{
-	return NULL;
-}
 #endif /* ARM64_BOARD_CONFIG_MSM8994 */

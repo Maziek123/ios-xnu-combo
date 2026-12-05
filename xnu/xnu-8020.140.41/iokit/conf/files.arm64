@@ -20,3 +20,4 @@ iokit/Kernel/arm/OP2Scaler.cpp					optional iokitcpp
 iokit/Kernel/arm/OP2Buttons.cpp					optional iokitcpp
 iokit/Kernel/arm/OP2Digitizer.cpp					optional iokitcpp
 iokit/Kernel/arm/OP2I2C.cpp					optional iokitcpp
+iokit/Kernel/arm/OP2GPU.cpp					optional iokitcpp
