@@ -19,6 +19,7 @@
 /reference/
 /out/mesa-host/
 /out/mesa-ios/
+/out/mesa-ios15/
 /out/op2netd/
 /out/xnu-boot.img
 /out/ios15-test-rd.img
