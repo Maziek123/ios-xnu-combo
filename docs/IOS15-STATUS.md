@@ -26,8 +26,8 @@ milestone **I2 (pass)** and most of **I3**. Nothing is committed: all of it is u
 cd ~/ios-xnu-combo                      # branch ios15
 bash tools/build-ios15-i2.sh            # kernel + out/xnu-boot.img (XNU_MAKE_ARGS=-k collects all errors)
 bash tools/build-ios15-i2.sh --no-xnu   # repackage only (EXTRA="kt=6" adds boot-args)
-SERIAL=97adbea2 bash tools/boot-daily.sh   # phone in TWRP: BCB cookie + fastboot boot, never flashes
-SERIAL=97adbea2 bash tools/pull-log.sh     # back in TWRP: logs/daily-*.log (ramoops console)
+SERIAL=<serial> bash tools/boot-daily.sh   # phone in TWRP: BCB cookie + fastboot boot, never flashes
+SERIAL=<serial> bash tools/pull-log.sh     # back in TWRP: logs/daily-*.log (ramoops console)
 ```
 - Kernel: `xnu/xnu-8020.140.41/BUILD/obj/DEVELOPMENT_ARM64_MSM8994/mach.development.msm8994` (+ `.unstripped` for
   `xcrun atos -o ... -arch arm64 -l 0xfffffff007004000 <addr>`; the kernel runs unslid).

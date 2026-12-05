@@ -7,8 +7,8 @@
 #   EXTRA="kt=6" tools/build-ios15-i2.sh # extra boot-args
 #   RAMDISK=out/ios15-test-rd.img tools/build-ios15-i2.sh   # root image as md0 (+ rd=md0); tools/mk-ios15-test-rd.sh
 # Boot it like every image, from TWRP (arms the BCB cookie, then fastboot boot; never flashes):
-#   SERIAL=97adbea2 bash tools/boot-daily.sh
-# then, back in TWRP: SERIAL=97adbea2 bash tools/pull-log.sh (the ramoops console, logs/daily-*.log).
+#   SERIAL=<serial> bash tools/boot-daily.sh
+# then, back in TWRP: SERIAL=<serial> bash tools/pull-log.sh (the ramoops console, logs/daily-*.log).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
