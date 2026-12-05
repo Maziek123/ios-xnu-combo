@@ -19,6 +19,82 @@
 #include <sys/systm.h>
 #include <mach/mach_time.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
+#include <stdarg.h>
+
+/*
+ * iOS 15 (2026-12-05): every GPU log line also goes into this buffer and is printed again at 150 s
+ * ("OP2 GPU REPLAY:"). The driver logs right after IOKit matching, and those lines had scrolled out of the ~260 KB
+ * ramoops console by the time it was pulled (logs/daily-20261205-172756.log: no GPU line left). Boot-arg
+ * gpu_replay=0: no replay.
+ */
+static char op2_gpu_logbuf[24576];
+static volatile SInt32 op2_gpu_logpos;
+static void op2_gpu_log(const char *fmt, ...) __printflike(1, 2);
+static void
+op2_gpu_log(const char *fmt, ...)
+{
+	char line[256];
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	if (n < 0) {
+		return;
+	}
+	if (n >= (int)sizeof(line)) {
+		n = (int)sizeof(line) - 1;
+	}
+	IOLog("%s", line);
+	SInt32 at = OSAddAtomic(n, &op2_gpu_logpos);
+	if (at >= 0 && at + n < (SInt32)sizeof(op2_gpu_logbuf)) {
+		memcpy(op2_gpu_logbuf + at, line, (size_t)n);
+	}
+}
+
+static void
+op2_gpu_replay(__unused thread_call_param_t a, __unused thread_call_param_t b)
+{
+	SInt32 end = op2_gpu_logpos;
+	if (end > (SInt32)sizeof(op2_gpu_logbuf)) {
+		end = (SInt32)sizeof(op2_gpu_logbuf);
+	}
+	IOLog("OP2 GPU REPLAY: %d bytes of the driver's start-up log follow\n", (int)end);
+	SInt32 i = 0;
+	while (i < end) {
+		SInt32 j = i;
+		while (j < end && op2_gpu_logbuf[j] != '\n') {
+			j++;
+		}
+		char line[260];
+		size_t len = (size_t)(j - i);
+		if (len > sizeof(line) - 1) {
+			len = sizeof(line) - 1;
+		}
+		memcpy(line, op2_gpu_logbuf + i, len);
+		line[len] = '\0';
+		IOLog("OP2 GPU REPLAY: %s\n", line);
+		i = j + 1;
+	}
+	IOLog("OP2 GPU REPLAY: end\n");
+}
+
+static void
+op2_gpu_replay_arm(void)
+{
+	static thread_call_t call;
+	uint32_t on = 1;
+	PE_parse_boot_argn("gpu_replay", &on, sizeof(on));
+	if (!on || call != NULL) {
+		return;
+	}
+	call = thread_call_allocate(op2_gpu_replay, NULL);
+	if (call != NULL) {
+		uint64_t deadline;
+		clock_interval_to_deadline(150, kSecondScale, &deadline);
+		thread_call_enter_delayed(call, deadline);
+	}
+}
 
 #ifndef IOMallocData
 #define IOMallocData(sz) IOMalloc(sz)
@@ -83,12 +159,12 @@ OP2GPU::readGPU(uint32_t word_offset)
 bool
 OP2GPU::uncollapseGDSC(uint32_t byte_offset, const char *name)
 {
-	IOLog("OP2 GPU: reading GDSC %s (offset 0x%04x)...\n", name, byte_offset);
+	op2_gpu_log("OP2 GPU: reading GDSC %s (offset 0x%04x)...\n", name, byte_offset);
 	uint32_t val = readMMSS(byte_offset);
-	IOLog("OP2 GPU: GDSC %s initial value = 0x%08x\n", name, val);
+	op2_gpu_log("OP2 GPU: GDSC %s initial value = 0x%08x\n", name, val);
 
 	if ((val & GDSC_PWR_ON_BIT) && !(val & GDSC_SW_COLLAPSE_BIT)) {
-		IOLog("OP2 GPU: GDSC %s already uncollapsed (0x%08x)\n", name, val);
+		op2_gpu_log("OP2 GPU: GDSC %s already uncollapsed (0x%08x)\n", name, val);
 		return true;
 	}
 
@@ -100,26 +176,26 @@ OP2GPU::uncollapseGDSC(uint32_t byte_offset, const char *name)
 	for (int i = 0; i < 100; i++) {
 		val = readMMSS(byte_offset);
 		if (val & GDSC_PWR_ON_BIT) {
-			IOLog("OP2 GPU: GDSC %s successfully uncollapsed (0x%08x, took %d us)\n",
+			op2_gpu_log("OP2 GPU: GDSC %s successfully uncollapsed (0x%08x, took %d us)\n",
 			      name, val, i * 10);
 			return true;
 		}
 		IODelay(10);
 	}
 
-	IOLog("OP2 GPU: WARNING: GDSC %s timeout waiting for PWR_ON (0x%08x)\n", name, val);
+	op2_gpu_log("OP2 GPU: WARNING: GDSC %s timeout waiting for PWR_ON (0x%08x)\n", name, val);
 	return false;
 }
 
 bool
 OP2GPU::enableBranchClock(uint32_t byte_offset, const char *name)
 {
-	IOLog("OP2 GPU: reading clock %s (offset 0x%04x)...\n", name, byte_offset);
+	op2_gpu_log("OP2 GPU: reading clock %s (offset 0x%04x)...\n", name, byte_offset);
 	uint32_t val = readMMSS(byte_offset);
-	IOLog("OP2 GPU: clock %s initial value = 0x%08x\n", name, val);
+	op2_gpu_log("OP2 GPU: clock %s initial value = 0x%08x\n", name, val);
 
 	if ((val & CBCR_CLK_ENABLE_BIT) && !(val & CBCR_CLK_OFF_BIT)) {
-		IOLog("OP2 GPU: Clock %s already active (0x%08x)\n", name, val);
+		op2_gpu_log("OP2 GPU: Clock %s already active (0x%08x)\n", name, val);
 		return true;
 	}
 
@@ -130,14 +206,14 @@ OP2GPU::enableBranchClock(uint32_t byte_offset, const char *name)
 	for (int i = 0; i < 100; i++) {
 		val = readMMSS(byte_offset);
 		if (!(val & CBCR_CLK_OFF_BIT)) {
-			IOLog("OP2 GPU: Clock %s enabled (0x%08x, took %d us)\n",
+			op2_gpu_log("OP2 GPU: Clock %s enabled (0x%08x, took %d us)\n",
 			      name, val, i * 10);
 			return true;
 		}
 		IODelay(10);
 	}
 
-	IOLog("OP2 GPU: WARNING: Clock %s timeout waiting for CLK_OFF==0 (0x%08x)\n", name, val);
+	op2_gpu_log("OP2 GPU: WARNING: Clock %s timeout waiting for CLK_OFF==0 (0x%08x)\n", name, val);
 	return false;
 }
 
@@ -146,14 +222,14 @@ OP2GPU::powerOnClocks(void)
 {
 	bool ok = true;
 
-	IOLog("OP2 GPU: Requesting VDD_GFX (PMI8994 S2) power rail uncollapse via RPM...\n");
+	op2_gpu_log("OP2 GPU: Requesting VDD_GFX (PMI8994 S2) power rail uncollapse via RPM...\n");
 	if (op2_rpm_power_on_gfx()) {
-		IOLog("OP2 GPU: VDD_GFX power rail enabled successfully via RPM!\n");
+		op2_gpu_log("OP2 GPU: VDD_GFX power rail enabled successfully via RPM!\n");
 	} else {
-		IOLog("OP2 GPU: WARNING: op2_rpm_power_on_gfx failed or unacknowledged!\n");
+		op2_gpu_log("OP2 GPU: WARNING: op2_rpm_power_on_gfx failed or unacknowledged!\n");
 	}
 
-	IOLog("OP2 GPU: probing MMSS GDSC power domains...\n");
+	op2_gpu_log("OP2 GPU: probing MMSS GDSC power domains...\n");
 	if (!uncollapseGDSC(MMSS_OXILI_CX_GDSC, "oxili_cx")) {
 		ok = false;
 	}
@@ -161,7 +237,7 @@ OP2GPU::powerOnClocks(void)
 		ok = false;
 	}
 
-	IOLog("OP2 GPU: probing MMSS branch clocks...\n");
+	op2_gpu_log("OP2 GPU: probing MMSS branch clocks...\n");
 	if (!enableBranchClock(MMSS_OXILICX_AHB_CBCR, "oxilicx_ahb")) {
 		ok = false;
 	}
@@ -268,19 +344,19 @@ op2_gpu_sec_ptbl_init(void)
 	if (rc == 0 && avail) {
 		rc = op2_gpu_scm(OP2_SCM_FN(OP2_SCM_SVC_INFO, 3), 1, OP2_SCM_SVC_MP, 0, 0, &ver, NULL);
 	}
-	IOLog("OP2 GPU: TZ MP feature version 0x%x (%u.%u.%u) avail=%u rc=%d\n",
+	op2_gpu_log("OP2 GPU: TZ MP feature version 0x%x (%u.%u.%u) avail=%u rc=%d\n",
 	      ver, ver >> 22, (ver >> 12) & 0x3ff, ver & 0xfff, avail, rc);
 
 	if (ver >= OP2_SCM_MAKE_VERSION(1, 1, 1)) {
 		uint32_t r = 0;
 		rc = op2_gpu_scm(OP2_SCM_FN(OP2_SCM_SVC_MP, 5), 2, 300U << 20, 0, 0, &r, NULL);
-		IOLog("OP2 GPU: SMC SET_CP_POOL_SIZE(300 MB): rc=%d ret=%u\n", rc, r);
+		op2_gpu_log("OP2 GPU: SMC SET_CP_POOL_SIZE(300 MB): rc=%d ret=%u\n", rc, r);
 		if (rc != 0) return false;
 	}
 
 	uint32_t size = 0, status = 0;
 	rc = op2_gpu_scm(OP2_SCM_FN(OP2_SCM_SVC_MP, 3), 1, 0, 0, 0, &size, &status);
-	IOLog("OP2 GPU: SMC PTBL_SIZE: rc=%d size=%u status=%u\n", rc, size, status);
+	op2_gpu_log("OP2 GPU: SMC PTBL_SIZE: rc=%d size=%u status=%u\n", rc, size, status);
 	if (rc != 0 || status != 0 || size == 0 || size > (16U << 20)) return false;
 
 	uint32_t alloc = (size + 0xffffU) & ~0xffffU;
@@ -290,7 +366,7 @@ op2_gpu_sec_ptbl_init(void)
 	void *pool = IOMallocContiguous(alloc, 0x10000, &phys);
 #pragma clang diagnostic pop
 	if (!pool) {
-		IOLog("OP2 GPU: cannot allocate %u bytes for TZ page tables\n", alloc);
+		op2_gpu_log("OP2 GPU: cannot allocate %u bytes for TZ page tables\n", alloc);
 		return false;
 	}
 	bzero(pool, alloc);
@@ -299,7 +375,7 @@ op2_gpu_sec_ptbl_init(void)
 	uint32_t pret = 0xdead;
 	/* SCM_ARGS(3, SCM_RW, SCM_VAL, SCM_VAL) = 3 | 2 << 4 */
 	rc = op2_gpu_scm(OP2_SCM_FN(OP2_SCM_SVC_MP, 4), 0x23, (uint32_t)phys, size, 0, &pret, NULL);
-	IOLog("OP2 GPU: SMC PTBL_INIT(phys 0x%llx, %u): rc=%d ret=%u\n", (uint64_t)phys, size, rc, pret);
+	op2_gpu_log("OP2 GPU: SMC PTBL_INIT(phys 0x%llx, %u): rc=%d ret=%u\n", (uint64_t)phys, size, rc, pret);
 	if (rc != 0 || pret != 0) {
 		return false;   /* leak the pool: TZ may already own part of it */
 	}
@@ -315,14 +391,14 @@ bool
 OP2GPU::restoreSMMUSecureConfig(void)
 {
 	if (!op2_gpu_sec_ptbl_init()) {
-		IOLog("OP2 GPU: TZ page-table pool not set up; trying restore_sec_cfg anyway\n");
+		op2_gpu_log("OP2 GPU: TZ page-table pool not set up; trying restore_sec_cfg anyway\n");
 	}
 	/* contexts KGSL attaches: 0 = gfx3d_user (sid 0), 1 = gfx3d_priv (sid 1) */
 	bool ok = true;
 	for (uint32_t ctx = 0; ctx < 2; ctx++) {
 		uint32_t scm_ret = 0xdead;
 		int32_t rc = op2_gpu_scm2(OP2_SCM_RESTORE_SEC_CFG, OP2_GPU_SMMU_SEC_ID, ctx, &scm_ret);
-		IOLog("OP2 GPU: SMC restore_sec_cfg(%u, ctx %u): rc=%d scm_ret=%u\n",
+		op2_gpu_log("OP2 GPU: SMC restore_sec_cfg(%u, ctx %u): rc=%d scm_ret=%u\n",
 		      OP2_GPU_SMMU_SEC_ID, ctx, rc, scm_ret);
 		if (rc != 0 || scm_ret != 0) ok = false;
 	}
@@ -331,7 +407,7 @@ OP2GPU::restoreSMMUSecureConfig(void)
 
 static uint32_t gOP2GPUInitSteps = 0x11;   /* gpu_init= bitmask (see initAdrenoRegisters): VBIF + SP/TP power (shaders need it; G3) */
 
-#define OP2_GPU_CP(n) do { if (fHangs == 0) IOLog("OP2 GPU: init checkpoint %s\n", n); } while (0)
+#define OP2_GPU_CP(n) do { if (fHangs == 0) op2_gpu_log("OP2 GPU: init checkpoint %s\n", n); } while (0)
 
 /*
  * gpu_init bits: 1 VBIF, 2 hang-detect, 4 UCHE, 8 SP regfile sleep, 16 SP/TP power
@@ -369,7 +445,7 @@ OP2GPU::initAdrenoRegisters(void)
 	}
 	if (fHangs == 0) {
 		OP2_GPU_CP("vbif read");
-		IOLog("OP2 GPU: VBIF VERSION=0x%08x CLKON=0x%08x GATE_OFF_WRREQ=0x%x RD_LIM=0x%08x/0x%08x WR_LIM=0x%08x/0x%08x QOS=0x%x XIN_HALT_CTRL0=0x%x CTRL1=0x%x\n",
+		op2_gpu_log("OP2 GPU: VBIF VERSION=0x%08x CLKON=0x%08x GATE_OFF_WRREQ=0x%x RD_LIM=0x%08x/0x%08x WR_LIM=0x%08x/0x%08x QOS=0x%x XIN_HALT_CTRL0=0x%x CTRL1=0x%x\n",
 		      readGPU(0x3000), readGPU(0x3001), readGPU(A4XX_VBIF_GATE_OFF_WRREQ_EN),
 		      readGPU(A4XX_VBIF_IN_RD_LIM_CONF0), readGPU(A4XX_VBIF_IN_RD_LIM_CONF1),
 		      readGPU(A4XX_VBIF_IN_WR_LIM_CONF0), readGPU(A4XX_VBIF_IN_WR_LIM_CONF1),
@@ -378,7 +454,7 @@ OP2GPU::initAdrenoRegisters(void)
 	}
 	if (readGPU(A4XX_VBIF_XIN_HALT_CTRL0) & 0x1f) {
 		writeGPU(A4XX_VBIF_XIN_HALT_CTRL0, 0);   /* un-halt the bus ports */
-		IOLog("OP2 GPU: VBIF ports were halted; cleared -> CTRL1=0x%x\n", readGPU(A4XX_VBIF_XIN_HALT_CTRL1));
+		op2_gpu_log("OP2 GPU: VBIF ports were halted; cleared -> CTRL1=0x%x\n", readGPU(A4XX_VBIF_XIN_HALT_CTRL1));
 	}
 	if (gOP2GPUInitSteps & 1) {   /* a430_vbif[] */
 		writeGPU(A4XX_VBIF_GATE_OFF_WRREQ_EN, 0x00000001);
@@ -413,7 +489,7 @@ OP2GPU::initAdrenoRegisters(void)
 		OP2_GPU_CP("sp-tp");
 	}
 	if (fHangs == 0) {
-		IOLog("OP2 GPU: core reset; RBBM_STATUS=0x%08x POWER_STATUS=0x%08x SP/TP=%s\n",
+		op2_gpu_log("OP2 GPU: core reset; RBBM_STATUS=0x%08x POWER_STATUS=0x%08x SP/TP=%s\n",
 		      readGPU(A4XX_RBBM_STATUS), pwr, sptp ? "on" : "off");
 	}
 	return true;
@@ -428,7 +504,7 @@ OP2GPU::allocRingBuffer(void)
 	fRingBufferVirt = (uint32_t *)IOMallocContiguous(OP2_GPU_RB_SIZE, 4096, &phys);
 #pragma clang diagnostic pop
 	if (!fRingBufferVirt) {
-		IOLog("OP2 GPU: ERROR: failed to allocate ringbuffer\n");
+		op2_gpu_log("OP2 GPU: ERROR: failed to allocate ringbuffer\n");
 		return false;
 	}
 	fRingBufferPhys = (uint64_t)phys;
@@ -439,13 +515,13 @@ OP2GPU::allocRingBuffer(void)
 	fStatusPageVirt = (uint32_t *)IOMallocContiguous(4096, 4096, &status_phys);
 #pragma clang diagnostic pop
 	if (!fStatusPageVirt) {
-		IOLog("OP2 GPU: ERROR: failed to allocate status page\n");
+		op2_gpu_log("OP2 GPU: ERROR: failed to allocate status page\n");
 		return false;
 	}
 	fStatusPagePhys = (uint64_t)status_phys;
 	bzero(fStatusPageVirt, 4096);
 	flushDcache((vm_offset_t)fStatusPageVirt, 4096);
-	IOLog("OP2 GPU: ring phys=0x%llx (%u dwords), status phys=0x%llx\n",
+	op2_gpu_log("OP2 GPU: ring phys=0x%llx (%u dwords), status phys=0x%llx\n",
 	      fRingBufferPhys, OP2_GPU_RB_DWORDS, fStatusPagePhys);
 	return true;
 }
@@ -486,7 +562,7 @@ OP2GPU::waitIdle(uint32_t timeout_us)
 void
 OP2GPU::dumpState(const char *why)
 {
-	IOLog("OP2 GPU: [%s] RPTR=%u WPTR=%u RBBM_STATUS=0x%08x INT0=0x%08x AHB_ERR=0x%08x "
+	op2_gpu_log("OP2 GPU: [%s] RPTR=%u WPTR=%u RBBM_STATUS=0x%08x INT0=0x%08x AHB_ERR=0x%08x "
 	      "ME_STAT=0x%08x HW_FAULT=0x%08x PROT=0x%08x fence(mem)=%u seq=%u\n",
 	      why, readGPU(A4XX_CP_RB_RPTR), fWPTR, readGPU(A4XX_RBBM_STATUS),
 	      readGPU(A4XX_RBBM_INT_0_STATUS), readGPU(A4XX_RBBM_AHB_ERROR_STATUS),
@@ -563,7 +639,7 @@ OP2GPU::bootstrapMicrocode(void)
 			if (i == 1) pfp_first = v;
 			if (v != op2_a430_pfp_fw[i]) pfp_bad++;
 		}
-		IOLog("OP2 GPU: ucode readback: ME %u/%u wrong (first 0x%08x want 0x%08x), PFP %u/%u wrong (first 0x%08x want 0x%08x); ME_CNTL was 0x%08x\n",
+		op2_gpu_log("OP2 GPU: ucode readback: ME %u/%u wrong (first 0x%08x want 0x%08x), PFP %u/%u wrong (first 0x%08x want 0x%08x); ME_CNTL was 0x%08x\n",
 		      me_bad, OP2_A430_PM4_FW_WORDS - 1, me_first, op2_a430_pm4_fw[1],
 		      pfp_bad, OP2_A430_PFP_FW_WORDS - 1, pfp_first, op2_a430_pfp_fw[1], cntl0);
 	}
@@ -607,7 +683,7 @@ OP2GPU::hwStart(void)
 	bootstrapMicrocode();
 	OP2_GPU_CP("ucode");
 	if (fHangs == 0) {
-		IOLog("OP2 GPU: pre-ME_INIT RPTR=%u ME_CNTL=0x%08x RBBM_STATUS=0x%08x RB_BASE=0x%08x RB_CNTL=0x%08x\n",
+		op2_gpu_log("OP2 GPU: pre-ME_INIT RPTR=%u ME_CNTL=0x%08x RBBM_STATUS=0x%08x RB_BASE=0x%08x RB_CNTL=0x%08x\n",
 		      readGPU(A4XX_CP_RB_RPTR), readGPU(A4XX_CP_ME_CNTL), readGPU(A4XX_RBBM_STATUS),
 		      readGPU(A4XX_CP_RB_BASE), readGPU(A4XX_CP_RB_CNTL));
 	}
@@ -662,7 +738,7 @@ OP2GPU::measureCoreMHz(void)
 	uint64_t us = op2_gpu_ticks_to_us(mach_absolute_time() - t0);
 	if (us == 0) us = 1;
 	uint32_t mhz = (uint32_t)((uint32_t)(c1 - c0) / us);
-	IOLog("OP2 GPU: core clock ~%u MHz (%u cycles / %llu us), always-on ~%llu kHz\n",
+	op2_gpu_log("OP2 GPU: core clock ~%u MHz (%u cycles / %llu us), always-on ~%llu kHz\n",
 	      mhz, c1 - c0, us, ((uint64_t)(uint32_t)(a1 - a0) * 1000ULL) / us);
 	return mhz;
 }
@@ -674,7 +750,7 @@ OP2GPU::voteCoreClock(uint32_t khz)
 	uint32_t val = khz;
 	bool ok = op2_rpm_request(OP2_RPM_SET_ACTIVE, OP2_RPM_RSC_CLK2,
 	    OP2_RPM_GFX3D_CLK_ID, &key, &val, 1);
-	IOLog("OP2 GPU: RPM gfx3d_clk_src vote %u kHz: %s\n", khz, ok ? "ACK" : "FAIL");
+	op2_gpu_log("OP2 GPU: RPM gfx3d_clk_src vote %u kHz: %s\n", khz, ok ? "ACK" : "FAIL");
 }
 
 /*
@@ -769,7 +845,7 @@ OP2GPU::tlbInvalidateAll(void)
 		if (!(readCB(OP2_CB_TLBSTATUS) & 1)) return;
 		IODelay(1);
 	}
-	IOLog("OP2 GPU SMMU: TLB sync did not finish (TLBSTATUS=0x%x)\n", readCB(OP2_CB_TLBSTATUS));
+	op2_gpu_log("OP2 GPU SMMU: TLB sync did not finish (TLBSTATUS=0x%x)\n", readCB(OP2_CB_TLBSTATUS));
 }
 
 /* the second-level table for 1 MB section s; created (and hooked into the first level) on demand. fMapLock held. */
@@ -815,7 +891,7 @@ OP2GPU::mapRange(uint64_t phys, uint64_t bytes)
 	uint64_t a = phys & ~0xFFFULL;
 	uint64_t end = (phys + bytes + 0xFFFULL) & ~0xFFFULL;
 	if (end > (1ULL << 32)) {
-		IOLog("OP2 GPU SMMU: map 0x%llx+0x%llx beyond 4 GB: not mapped\n", phys, bytes);
+		op2_gpu_log("OP2 GPU SMMU: map 0x%llx+0x%llx beyond 4 GB: not mapped\n", phys, bytes);
 		return;
 	}
 	IOLockLock(fMapLock);
@@ -825,7 +901,7 @@ OP2GPU::mapRange(uint64_t phys, uint64_t bytes)
 		if (send > end) send = end;
 		uint32_t *l2 = l2For(s, true);
 		if (!l2) {
-			IOLog("OP2 GPU SMMU: no second-level table for 0x%llx: rest of 0x%llx+0x%llx NOT mapped\n", a, phys, bytes);
+			op2_gpu_log("OP2 GPU SMMU: no second-level table for 0x%llx: rest of 0x%llx+0x%llx NOT mapped\n", a, phys, bytes);
 			break;
 		}
 		uint8_t *ref = fL2Ref[s];
@@ -884,7 +960,7 @@ OP2GPU::mapDescriptor(IOMemoryDescriptor *md, uint64_t bytes, bool map)
 		IOByteCount len = 0;
 		uint64_t p = (uint64_t)md->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
 		if (!p || !len) {
-			IOLog("OP2 GPU SMMU: descriptor has no segment at +0x%llx of 0x%llx\n", off, bytes);
+			op2_gpu_log("OP2 GPU SMMU: descriptor has no segment at +0x%llx of 0x%llx\n", off, bytes);
 			break;
 		}
 		if (len > bytes - off) len = (IOByteCount)(bytes - off);
@@ -893,7 +969,7 @@ OP2GPU::mapDescriptor(IOMemoryDescriptor *md, uint64_t bytes, bool map)
 		segs++;
 	}
 	if (map && segs > 1) {
-		IOLog("OP2 GPU SMMU: descriptor of 0x%llx bytes mapped as %u physical segments\n", bytes, segs);
+		op2_gpu_log("OP2 GPU SMMU: descriptor of 0x%llx bytes mapped as %u physical segments\n", bytes, segs);
 	}
 }
 
@@ -947,7 +1023,7 @@ OP2GPU::checkSMMUFault(const char *where)
 	uint32_t fsr = pollSMMUFault();
 	if (fsr && n0 < kOP2FaultLog) {
 		const struct op2_smmu_fault *f = &fFaults[n0];
-		IOLog("OP2 GPU SMMU FAULT [%s]: %s 0x%08x FSR=0x%08x (%s%s%s%s%s) FSYNR0=0x%08x\n",
+		op2_gpu_log("OP2 GPU SMMU FAULT [%s]: %s 0x%08x FSR=0x%08x (%s%s%s%s%s) FSYNR0=0x%08x\n",
 		      where, (f->fsynr0 & OP2_FSYNR0_WNR) ? "write" : "read", f->far, fsr,
 		      (fsr & OP2_FSR_TF) ? "translation " : "", (fsr & OP2_FSR_AFF) ? "access-flag " : "",
 		      (fsr & OP2_FSR_PF) ? "permission " : "", (fsr & OP2_FSR_EF) ? "external " : "",
@@ -967,7 +1043,7 @@ OP2GPU::enableTranslation(void)
 	fL2Virt = (uint32_t **)IOMalloc(4096 * sizeof(uint32_t *));
 	fL2Ref = (uint8_t **)IOMalloc(4096 * sizeof(uint8_t *));
 	if (!fPageTableVirt || !fL2Virt || !fL2Ref) {
-		IOLog("OP2 GPU SMMU: no memory for the page table\n");
+		op2_gpu_log("OP2 GPU SMMU: no memory for the page table\n");
 		return false;
 	}
 	fPageTablePhys = (uint64_t)phys;
@@ -982,13 +1058,13 @@ OP2GPU::enableTranslation(void)
 
 	uint32_t sctlr0 = readCB(OP2_CB_SCTLR);
 	if (!programCB0()) {
-		IOLog("OP2 GPU SMMU: CB0 did not take our values (SCTLR 0x%08x TTBR0 0x%08x): translation stays OFF\n",
+		op2_gpu_log("OP2 GPU SMMU: CB0 did not take our values (SCTLR 0x%08x TTBR0 0x%08x): translation stays OFF\n",
 		      readCB(OP2_CB_SCTLR), readCB(OP2_CB_TTBR0));
 		writeCB(OP2_CB_SCTLR, sctlr0);
 		return false;
 	}
 	fXlate = true;
-	IOLog("OP2 GPU SMMU: translation ON (CB0 SCTLR 0x%08x -> 0x%08x, table phys 0x%llx, 4 KB pages, RAZ/WI on fault); "
+	op2_gpu_log("OP2 GPU SMMU: translation ON (CB0 SCTLR 0x%08x -> 0x%08x, table phys 0x%llx, 4 KB pages, RAZ/WI on fault); "
 	      "ring+fence mapped (%u pages)\n", sctlr0, readCB(OP2_CB_SCTLR), fPageTablePhys, fPagesMapped);
 	return true;
 }
@@ -1131,7 +1207,7 @@ OP2GPU::probeSMMU(void)
 		uint32_t fsr = c[0x058 / 4];
 		uint32_t far = c[0x060 / 4];
 		uint32_t fsynr0 = c[0x068 / 4];
-		IOLog("OP2 GPU: SMMU CB%u SCTLR=0x%08x (M=%u CFCFG(stall)=%u) TTBR0=0x%08x FSR=0x%08x FAR=0x%08x FSYNR0=0x%08x\n",
+		op2_gpu_log("OP2 GPU: SMMU CB%u SCTLR=0x%08x (M=%u CFCFG(stall)=%u) TTBR0=0x%08x FSR=0x%08x FAR=0x%08x FSYNR0=0x%08x\n",
 		      cb, sctlr, sctlr & 1, (sctlr >> 7) & 1, ttbr0, fsr, far, fsynr0);
 	}
 }
@@ -1186,7 +1262,7 @@ OP2GPU::probeFences(void)
 	flushDcache((vm_offset_t)tail, 32);
 	bool mw1 = st[1] == 0xc0de0001, mw2 = st[2] == 0xc0de0002, reg = readGPU(0x578) == 0xc0de0003;
 	bool r2m = st[3] == 0xc0de0003, tl = tail[0] == 0xc0de0004;
-	IOLog("OP2 GPU: write probe idle=%d MEM_WRITE#1=%s MEM_WRITE#2=%s CP->reg=%s REG_TO_MEM=%s MEM_WRITE->ring=%s "
+	op2_gpu_log("OP2 GPU: write probe idle=%d MEM_WRITE#1=%s MEM_WRITE#2=%s CP->reg=%s REG_TO_MEM=%s MEM_WRITE->ring=%s "
 	      "(0x%08x 0x%08x 0x%08x 0x%08x 0x%08x)\n", idle,
 	      mw1 ? "OK" : "FAIL", mw2 ? "OK" : "FAIL", reg ? "OK" : "FAIL", r2m ? "OK" : "FAIL", tl ? "OK" : "FAIL",
 	      st[1], st[2], readGPU(0x578), st[3], tail[0]);
@@ -1208,12 +1284,12 @@ OP2GPU::probeFences(void)
 		waitIdle(50000);
 		IODelay(1000);
 		flushDcache((vm_offset_t)fStatusPageVirt, 64);
-		IOLog("OP2 GPU: event test: CACHE_FLUSH_TS=0x%08x MEM_WRITE after it=0x%08x\n", st[4], st[5]);
+		op2_gpu_log("OP2 GPU: event test: CACHE_FLUSH_TS=0x%08x MEM_WRITE after it=0x%08x\n", st[4], st[5]);
 	}
 	writeGPU(A4XX_RBBM_AHB_CMD, 1U << 4);   /* clear latched AHB error */
 	st[0] = 0;
 	flushDcache((vm_offset_t)fStatusPageVirt, 64);
-	IOLog("OP2 GPU: fence mode %s\n", fFenceMode == kOP2FenceMemWrite ? "memwrite" : "RPTR (no GPU memory writes!)");
+	op2_gpu_log("OP2 GPU: fence mode %s\n", fFenceMode == kOP2FenceMemWrite ? "memwrite" : "RPTR (no GPU memory writes!)");
 }
 
 bool
@@ -1287,7 +1363,7 @@ OP2GPU::waitForFence(uint32_t fence, uint32_t timeout_ms)
 	bool stuck = (int32_t)(fFenceSeq - readFenceMem()) > 0 &&
 	    op2_gpu_ticks_to_us(mach_absolute_time() - last_move) >= 100000ULL;
 	if (timeout_ms >= 50 || stuck) {
-		IOLog("OP2 GPU: fence %u timeout after %u ms (done=%u seq=%u stuck=%d)\n",
+		op2_gpu_log("OP2 GPU: fence %u timeout after %u ms (done=%u seq=%u stuck=%d)\n",
 		      fence, timeout_ms, readFenceMem(), fFenceSeq, stuck);
 	}
 	if (stuck && fFenceMode != kOP2FenceRptr) {
@@ -1311,14 +1387,14 @@ OP2GPU::recover(const char *why)
 		/* the SMMU shares the GPU's power domain: if the reset touched CB0, put our table back */
 		uint32_t was = readCB(OP2_CB_SCTLR);
 		bool again = programCB0();
-		IOLog("OP2 GPU SMMU: CB0 SCTLR was 0x%08x after recovery; reprogrammed: %s\n", was, again ? "ok" : "FAILED");
+		op2_gpu_log("OP2 GPU SMMU: CB0 SCTLR was 0x%08x after recovery; reprogrammed: %s\n", was, again ? "ok" : "FAILED");
 	}
 	if (fStatusPageVirt) {
 		((volatile uint32_t *)fStatusPageVirt)[0] = fFenceSeq;
 		flushDcache((vm_offset_t)fStatusPageVirt, 64);
 	}
 	fHardwareInitialized = ok;
-	IOLog("OP2 GPU: recovery #%u after '%s': %s (fences retired up to %u)\n",
+	op2_gpu_log("OP2 GPU: recovery #%u after '%s': %s (fences retired up to %u)\n",
 	      fHangs, why, ok ? "GPU restarted" : "RESTART FAILED", fFenceSeq);
 	IOLockUnlock(fLock);
 	return ok;
@@ -1341,7 +1417,7 @@ OP2GPU::selfTest(uint32_t count)
 	uint32_t *ib = (uint32_t *)IOMallocContiguous(4096, 4096, &ib_phys);
 #pragma clang diagnostic pop
 	if (!ib) {
-		IOLog("OP2 GPU G0: no memory for self-test\n");
+		op2_gpu_log("OP2 GPU G0: no memory for self-test\n");
 		return;
 	}
 	volatile uint32_t *scratch = (volatile uint32_t *)&ib[512];   /* +2 KB */
@@ -1369,7 +1445,7 @@ OP2GPU::selfTest(uint32_t count)
 		if (us > maxA) maxA = us;
 		flushDcache((vm_offset_t)scratch, 64);
 		if (fFenceMode != kOP2FenceRptr && scratch[0] != i) {
-			if (badA < 3) IOLog("OP2 GPU G0: serial %u: scratch=%u\n", i, scratch[0]);
+			if (badA < 3) op2_gpu_log("OP2 GPU G0: serial %u: scratch=%u\n", i, scratch[0]);
 			badA++;
 		}
 	}
@@ -1387,7 +1463,7 @@ OP2GPU::selfTest(uint32_t count)
 	bool okB = (failB == 0) && waitForFence(last, 2000);
 	uint64_t usB = op2_gpu_ticks_to_us(mach_absolute_time() - t0);
 
-	IOLog("OP2 GPU G0: serial %u/%u ok, %u wrong-data, avg %llu us max %llu us; "
+	op2_gpu_log("OP2 GPU G0: serial %u/%u ok, %u wrong-data, avg %llu us max %llu us; "
 	      "burst %u %s in %llu us; mode=%u clock=%u MHz\n",
 	      doneA, count, badA, doneA ? totA / doneA : 0, maxA,
 	      count, okB ? "ok" : "FAILED", usB, fFenceMode, fCoreMHz);
@@ -1419,7 +1495,7 @@ OP2GPU::selfTest(uint32_t count)
 		uint32_t pf = 0;
 		bool after = submitIndirectBuffer(ib_phys, 5, &pf) && waitForFence(pf, 200);
 		flushDcache((vm_offset_t)scratch, 64);
-		IOLog("OP2 GPU G0: hang test: hung=%d recovered=%d post-recovery submit=%s (scratch=0x%08x)\n",
+		op2_gpu_log("OP2 GPU G0: hang test: hung=%d recovered=%d post-recovery submit=%s (scratch=0x%08x)\n",
 		      hung, fHangs > hangs0, (after && scratch[0] == 0xbeef0001) ? "ok" : "FAILED",
 		      scratch[0]);
 	}
@@ -1457,7 +1533,7 @@ OP2GPU::selfTestG1(void)
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 	uint32_t *mem = (uint32_t *)IOMallocContiguous(kSize + 0x10000, 4096, &phys);
 #pragma clang diagnostic pop
-	if (!mem) { IOLog("OP2 GPU G1: no memory\n"); return; }
+	if (!mem) { op2_gpu_log("OP2 GPU G1: no memory\n"); return; }
 	uint32_t *ib = mem + kIB / 4;
 	volatile uint32_t *src = mem + kSrc / 4;
 	volatile uint32_t *dst = mem + kDst / 4;
@@ -1525,7 +1601,7 @@ OP2GPU::selfTestG1(void)
 	uint32_t bad4 = 0;
 	for (uint32_t i = 0; i < 16000; i++) if (dst[i] != (0x0f000000u | i)) bad4++;
 
-	IOLog("OP2 GPU G1: fill256 %s (%u wrong, canary %s, int 0x%x); MEM_TO_MEM %s (got 0x%08x want 0x%08x, int 0x%x); "
+	op2_gpu_log("OP2 GPU G1: fill256 %s (%u wrong, canary %s, int 0x%x); MEM_TO_MEM %s (got 0x%08x want 0x%08x, int 0x%x); "
 	      "copy4096 via MEM_TO_MEM64 %s (%u wrong, canary %s, int 0x%x) in %llu us; fill16000 %s %u wrong in %llu us\n",
 	      ok1 ? "done" : "TIMEOUT", bad1, canary1 ? "ok" : "HIT", int1,
 	      ok2 ? (good2 ? "ok" : "WRONG") : "TIMEOUT", v2, src[0x10], int2,
@@ -1609,7 +1685,7 @@ op2_pool_init(uint32_t metal_level)
 	    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
 	    (vm_size_t)gPoolBytes, 0x00000000FFFFF000ULL);
 	if (!gPool || !gPoolLock) {
-		IOLog("OP2 GPU POOL: no %llu MB contiguous below 4 GB at boot: large buffers allocate as before\n",
+		op2_gpu_log("OP2 GPU POOL: no %llu MB contiguous below 4 GB at boot: large buffers allocate as before\n",
 		      gPoolBytes >> 20);
 		OSSafeReleaseNULL(gPool);
 		return;
@@ -1619,7 +1695,7 @@ op2_pool_init(uint32_t metal_level)
 	gPoolFree[0].off = 0;
 	gPoolFree[0].len = gPoolBytes;
 	gPoolNFree = 1;
-	IOLog("OP2 GPU POOL: %llu MB at phys 0x%llx for buffers of %llu MB or more\n", gPoolBytes >> 20,
+	op2_gpu_log("OP2 GPU POOL: %llu MB at phys 0x%llx for buffers of %llu MB or more\n", gPoolBytes >> 20,
 	      gPoolPhys, OP2_GPU_POOL_MIN >> 20);
 }
 
@@ -1650,7 +1726,7 @@ op2_pool_alloc(uint64_t len, uint64_t *off)
 		}
 		static unsigned sLogged;
 		if (sLogged++ < 40)
-			IOLog("OP2 GPU POOL: %llu KB wanted: %llu KB free of %llu MB, largest %llu KB, %u extents\n", len >> 10,
+			op2_gpu_log("OP2 GPU POOL: %llu KB wanted: %llu KB free of %llu MB, largest %llu KB, %u extents\n", len >> 10,
 			    freeBytes >> 10, gPoolBytes >> 20, largest >> 10, gPoolNFree);
 	}
 	IOLockUnlock(gPoolLock);
@@ -1681,7 +1757,7 @@ op2_pool_free(uint64_t off, uint64_t len)
 		gPoolFree[i].len = len;
 		gPoolNFree++;
 	} else {
-		IOLog("OP2 GPU POOL: free list full: %llu bytes at +0x%llx lost\n", len, off);
+		op2_gpu_log("OP2 GPU POOL: free list full: %llu bytes at +0x%llx lost\n", len, off);
 	}
 	IOLockUnlock(gPoolLock);
 }
@@ -1726,6 +1802,7 @@ OP2GPU::start(IOService *provider)
 {
 	if (!IOService::start(provider))
 		return false;
+	op2_gpu_replay_arm();
 	if (!gHeldLock)
 		gHeldLock = IOLockAlloc();
 	{
@@ -1737,7 +1814,7 @@ OP2GPU::start(IOService *provider)
 	uint32_t gpu_arg = 1;
 	PE_parse_boot_argn("gpu", &gpu_arg, sizeof(gpu_arg));
 	if (gpu_arg == 0) {
-		IOLog("OP2 GPU: driver disabled (gpu=0)\n");
+		op2_gpu_log("OP2 GPU: driver disabled (gpu=0)\n");
 		registerService();
 		return true;
 	}
@@ -1751,7 +1828,7 @@ OP2GPU::start(IOService *provider)
 	uint32_t gpu_smmu = 1;   /* read SMMU context banks (global space reset the SoC, r6) */
 	PE_parse_boot_argn("gpu_smmu", &gpu_smmu, sizeof(gpu_smmu));
 
-	IOLog("OP2 GPU: Adreno 430 (gpu_hw=%u gpu_khz=%u selftest=%u)\n",
+	op2_gpu_log("OP2 GPU: Adreno 430 (gpu_hw=%u gpu_khz=%u selftest=%u)\n",
 	      gpu_hw, gpu_khz, gpu_selftest);
 
 	setProperty("DeviceName", "Qualcomm Adreno 430");
@@ -1776,13 +1853,13 @@ OP2GPU::start(IOService *provider)
 	fMMSSBase = ml_io_map(OP2_MMSSCC_PHYS_BASE, OP2_MMSSCC_PHYS_SIZE);
 	fGPUBase = ml_io_map(OP2_ADRENO_PHYS_BASE, OP2_ADRENO_PHYS_SIZE);
 	if (!fMMSSBase || !fGPUBase) {
-		IOLog("OP2 GPU: ERROR: MMIO map failed\n");
+		op2_gpu_log("OP2 GPU: ERROR: MMIO map failed\n");
 		registerService();
 		return true;
 	}
 
 	if (!powerOnClocks()) {
-		IOLog("OP2 GPU: powerOnClocks failed; not touching Adreno MMIO\n");
+		op2_gpu_log("OP2 GPU: powerOnClocks failed; not touching Adreno MMIO\n");
 		setProperty("HardwareAccelerated", kOSBooleanFalse);
 		registerService();
 		return true;
@@ -1822,12 +1899,12 @@ OP2GPU::start(IOService *provider)
 	}
 
 	if (!hwStart()) {
-		IOLog("OP2 GPU: hardware start failed\n");
+		op2_gpu_log("OP2 GPU: hardware start failed\n");
 		setProperty("HardwareAccelerated", kOSBooleanFalse);
 		registerService();
 		return true;
 	}
-	IOLog("OP2 GPU: CP running (ME_INIT idle, RPTR=%u)\n", readGPU(A4XX_CP_RB_RPTR));
+	op2_gpu_log("OP2 GPU: CP running (ME_INIT idle, RPTR=%u)\n", readGPU(A4XX_CP_RB_RPTR));
 
 	fCoreMHz = measureCoreMHz();
 	if (gpu_smmu) {
@@ -1846,14 +1923,14 @@ OP2GPU::start(IOService *provider)
 	}
 	if (fXlate) {
 		checkSMMUFault("after self-tests");
-		IOLog("OP2 GPU SMMU: after self-tests: %u fault latches in all, %u pages still mapped\n",
+		op2_gpu_log("OP2 GPU SMMU: after self-tests: %u fault latches in all, %u pages still mapped\n",
 		      fFaultCount, fPagesMapped);
 	}
 	setProperty("GPUCoreMHz", fCoreMHz, 32);
 	setProperty("FenceMode", fFenceMode, 32);
 	setProperty("HardwareAccelerated", fHardwareInitialized ? kOSBooleanTrue : kOSBooleanFalse);
 	registerService();
-	IOLog("OP2 GPU: ready=%d fence-mode=%u hangs=%u\n", fHardwareInitialized, fFenceMode, fHangs);
+	op2_gpu_log("OP2 GPU: ready=%d fence-mode=%u hangs=%u\n", fHardwareInitialized, fFenceMode, fHangs);
 	return true;
 }
 
@@ -1926,7 +2003,7 @@ OP2GPU::newUserClient(task_t owningTask, void *securityID,
 		if (strcmp(name, "mediaserverd") == 0) {
 			static int sLogged;
 			if (sLogged++ < 3)
-				IOLog("OP2 GPU: user client (type 0x%x) refused for mediaserverd\n", type);
+				op2_gpu_log("OP2 GPU: user client (type 0x%x) refused for mediaserverd\n", type);
 			return kIOReturnUnsupported;
 		}
 	}
@@ -1953,7 +2030,7 @@ OP2GPU::newUserClient(task_t owningTask, void *securityID,
 	}
 
 	*handler = client;
-	IOLog("OP2 GPU: new user client connected (task=%p type=0x%x)\n", owningTask, type);
+	op2_gpu_log("OP2 GPU: new user client connected (task=%p type=0x%x)\n", owningTask, type);
 	return kIOReturnSuccess;
 }
 
@@ -2066,7 +2143,7 @@ op2_held_check(struct op2_held *h, const char *when)
 	long first = op2_first_diff(h->kaddr, h->bytes, kHeldWord, &n);
 	if (first >= 0) {
 		if (gReports++ < 40) {
-			IOLog("OP2 GPU HELD: buffer %u (phys 0x%llx, %llu bytes, closed #%u) CHANGED after close (%s): "
+			op2_gpu_log("OP2 GPU HELD: buffer %u (phys 0x%llx, %llu bytes, closed #%u) CHANGED after close (%s): "
 			      "%u words differ, first at +0x%lx = 0x%08x\n",
 			      h->handle, h->phys, h->bytes, h->seq, when, n, first * 4, h->kaddr[first]);
 		}
@@ -2104,7 +2181,7 @@ OP2GPUUserClient::releaseBuffer(struct op2_gpu_client_buffer *b, uint32_t handle
 	if (b->fence != 0 && fOwner) {
 		done = fOwner->waitForFence(b->fence, 1000);
 		if (!done && gReports++ < 40) {
-			IOLog("OP2 GPU HELD: buffer %u closed with fence %u still pending\n", handle, b->fence);
+			op2_gpu_log("OP2 GPU HELD: buffer %u closed with fence %u still pending\n", handle, b->fence);
 		}
 	}
 	/* after the fence: the GPU is done with it. Unmapped either way, so a late GPU access faults instead of
@@ -2125,7 +2202,7 @@ OP2GPUUserClient::releaseBuffer(struct op2_gpu_client_buffer *b, uint32_t handle
 			uint32_t *guard = (uint32_t *)b->kernel_addr + b->size / 4;
 			long first = op2_first_diff(guard, OP2_GPU_GUARD, kGuardWord, &n);
 			if (first >= 0 && gReports++ < 40) {
-				IOLog("OP2 GPU GUARD: buffer %u (phys 0x%llx, %llu bytes) written PAST ITS END: %u words of the "
+				op2_gpu_log("OP2 GPU GUARD: buffer %u (phys 0x%llx, %llu bytes) written PAST ITS END: %u words of the "
 				      "guard differ, first at end+0x%lx = 0x%08x\n",
 				      handle, b->phys_addr, b->size, n, first * 4, guard[first]);
 			}
@@ -2208,7 +2285,7 @@ OP2GPUUserClient::clientClose(void)
 	if (gHeldLock) {
 		IOLockLock(gHeldLock);
 		op2_held_sweep("client exit");
-		IOLog("OP2 GPU HELD: client exit: %u buffers (%llu bytes) held, %u reports so far\n",
+		op2_gpu_log("OP2 GPU HELD: client exit: %u buffers (%llu bytes) held, %u reports so far\n",
 		      gHeldCount, gHeldBytes, gReports);
 		IOLockUnlock(gHeldLock);
 	}
@@ -2267,7 +2344,7 @@ OP2GPUUserClient::gemNew(struct msm_gem_new *req)
 	if (slot == -1) {
 		IOLockUnlock(fLock);
 		if (refusals++ < 20)
-			IOLog("OP2 GPU Client: gemNew %llu bytes refused: all %u buffer slots in use\n", req->size,
+			op2_gpu_log("OP2 GPU Client: gemNew %llu bytes refused: all %u buffer slots in use\n", req->size,
 			      OP2_GPU_MAX_BUFFERS);
 		return kIOReturnNoSpace;
 	}
@@ -2316,7 +2393,7 @@ OP2GPUUserClient::gemNew(struct msm_gem_new *req)
 				}
 				IOLockUnlock(gPoolLock);
 			}
-			IOLog("OP2 GPU Client: gemNew %llu bytes refused: no contiguous memory below 4 GB (held %llu bytes; "
+			op2_gpu_log("OP2 GPU Client: gemNew %llu bytes refused: no contiguous memory below 4 GB (held %llu bytes; "
 			      "pool %llu MB, free %llu KB in %u ranges, largest %llu KB)\n", req->size, gHeldBytes,
 			      gPoolBytes >> 20, pfree >> 10, gPoolNFree, plargest >> 10);
 		}
@@ -2345,7 +2422,7 @@ OP2GPUUserClient::gemNew(struct msm_gem_new *req)
 	static uint32_t sGemNewLogged = 0;
 	if (sGemNewLogged < 4 || aligned_size >= (4ULL << 20)) {   /* first few, and big ones */
 		sGemNewLogged++;
-		IOLog("OP2 GPU Client: gemNew handle %u (size %llu bytes, phys 0x%llx%s)\n",
+		op2_gpu_log("OP2 GPU Client: gemNew handle %u (size %llu bytes, phys 0x%llx%s)\n",
 		      req->handle, aligned_size, phys, pool_len ? ", pool" : "");
 	}
 
@@ -2412,7 +2489,7 @@ OP2GPUUserClient::describeFaults(const char *where)
 	uint32_t total = fOwner->fFaultCount;
 	if (total == fFaultsSeen) return;
 	IOLockLock(fLock);
-	IOLog("OP2 GPU SMMU: [%s] %u new fault latch(es), total %u (%u MULTI, %u writes), FAR 0x%08x..0x%08x\n",
+	op2_gpu_log("OP2 GPU SMMU: [%s] %u new fault latch(es), total %u (%u MULTI, %u writes), FAR 0x%08x..0x%08x\n",
 	      where, total - fFaultsSeen, total, fOwner->fFaultMulti, fOwner->fFaultWrites,
 	      fOwner->fFaultMin, fOwner->fFaultMax);
 	for (uint32_t n = fFaultsSeen; n < total && n < OP2GPU::kOP2FaultLog; n++) {
@@ -2437,16 +2514,16 @@ OP2GPUUserClient::describeFaults(const char *where)
 		} else {
 			snprintf(where_buf, sizeof(where_buf), "below every buffer of this client");
 		}
-		IOLog("OP2 GPU SMMU FAULT #%u: %s 0x%08x FSR=0x%08x FSYNR0=0x%08x (fence %u retired): %s%s\n",
+		op2_gpu_log("OP2 GPU SMMU FAULT #%u: %s 0x%08x FSR=0x%08x FSYNR0=0x%08x (fence %u retired): %s%s\n",
 		      n + 1, (f->fsynr0 & (1U << 4)) ? "WRITE" : "read", f->far, f->fsr, f->fsynr0, f->fence, where_buf,
 		      above >= 0 ? "" : "; above every buffer");
 		if (above >= 0) {
-			IOLog("OP2 GPU SMMU FAULT #%u:   0x%llx before buffer %d (phys 0x%llx, 0x%llx bytes)\n",
+			op2_gpu_log("OP2 GPU SMMU FAULT #%u:   0x%llx before buffer %d (phys 0x%llx, 0x%llx bytes)\n",
 			      n + 1, fBuffers[above].phys_addr - far, above + 1, fBuffers[above].phys_addr, fBuffers[above].size);
 		}
 	}
 	if (total > OP2GPU::kOP2FaultLog && fFaultsSeen < OP2GPU::kOP2FaultLog) {
-		IOLog("OP2 GPU SMMU: only the first %u latches are kept; the rest show in the count and FAR range\n",
+		op2_gpu_log("OP2 GPU SMMU: only the first %u latches are kept; the rest show in the count and FAR range\n",
 		      (uint32_t)OP2GPU::kOP2FaultLog);
 	}
 	fFaultsSeen = total;
@@ -2532,7 +2609,7 @@ OP2GPUUserClient::gemSubmit(struct msm_gem_submit *req)
 		}
 	}
 	if ((++sSubmits & 511) == 0) {
-		IOLog("OP2 GPU: 512 submissions: cache cleaned over %llu KB, skipped %llu KB\n", sCleaned >> 10,
+		op2_gpu_log("OP2 GPU: 512 submissions: cache cleaned over %llu KB, skipped %llu KB\n", sCleaned >> 10,
 		      sSkipped >> 10);
 		sCleaned = sSkipped = 0;
 	}
@@ -2590,7 +2667,7 @@ OP2GPUUserClient::gemSubmit(struct msm_gem_submit *req)
 		static uint32_t sSubmitsLogged = 0;
 		if (sSubmitsLogged < 8 || (last_fence % 1000) == 0) {
 			sSubmitsLogged++;
-			IOLog("OP2 GPU Client: gemSubmit fence %u (%u cmds, %u bos)\n", last_fence, req->nr_cmds, req->nr_bos);
+			op2_gpu_log("OP2 GPU Client: gemSubmit fence %u (%u cmds, %u bos)\n", last_fence, req->nr_cmds, req->nr_bos);
 		}
 	}
 	return ret;
@@ -2822,7 +2899,7 @@ OP2GPUUserClient::externalMethod(uint32_t selector,
 		uint32_t sid = req.surface_id ? req.surface_id : 1;
 		OP2Surface *s = op2_surface_copy(sid);
 		if (!s) {
-			IOLog("OP2 GPU Client: kOP2Surface surface %u not found\n", sid);
+			op2_gpu_log("OP2 GPU Client: kOP2Surface surface %u not found\n", sid);
 			return kIOReturnNotFound;
 		}
 
@@ -2875,7 +2952,7 @@ OP2GPUUserClient::externalMethod(uint32_t selector,
 			else fOwner->mapRange(phys, buf_size);   /* the panel carveout (physically contiguous) */
 		}
 		if (s->memory && segLen < buf_size) {
-			IOLog("OP2 GPU Client: surface %u is NOT physically contiguous (first segment %llu of %llu bytes): "
+			op2_gpu_log("OP2 GPU Client: surface %u is NOT physically contiguous (first segment %llu of %llu bytes): "
 			      "the GPU sees it at phys 0x%llx as if it were\n", sid, (uint64_t)segLen, buf_size, phys);
 		}
 
@@ -2887,7 +2964,7 @@ OP2GPUUserClient::externalMethod(uint32_t selector,
 		req.stride = s->bytesPerRow ? s->bytesPerRow : (1088 * 4);
 		req.format = s->pixelFormat;
 
-		IOLog("OP2 GPU Client: kOP2Surface bound surface %u -> handle %u (phys 0x%llx, size %llu, %ux%u stride %u)\n",
+		op2_gpu_log("OP2 GPU Client: kOP2Surface bound surface %u -> handle %u (phys 0x%llx, size %llu, %ux%u stride %u)\n",
 		      sid, req.handle, phys, buf_size, req.width, req.height, req.stride);
 
 		IOLockUnlock(fLock);
@@ -2914,7 +2991,7 @@ OP2GPUUserClient::externalMethod(uint32_t selector,
 		}
 		if (len == 0) return kIOReturnBadArgument;
 		line[len] = 0;
-		IOLog("OP2 GPU user: %s\n", line);
+		op2_gpu_log("OP2 GPU user: %s\n", line);
 		return kIOReturnSuccess;
 	}
 
@@ -2922,13 +2999,13 @@ OP2GPUUserClient::externalMethod(uint32_t selector,
 		op2_fb_kick_panel_external();
 		static uint32_t sShowLogged = 0;
 		if (++sShowLogged <= 3) {
-			IOLog("OP2 GPU Client: kOP2Show kicked display panel (#%u)\n", sShowLogged);
+			op2_gpu_log("OP2 GPU Client: kOP2Show kicked display panel (#%u)\n", sShowLogged);
 		}
 		return kIOReturnSuccess;
 	}
 
 	default:
-		IOLog("OP2 GPU Client: unhandled selector 0x%x\n", selector);
+		op2_gpu_log("OP2 GPU Client: unhandled selector 0x%x\n", selector);
 		return kIOReturnUnsupported;
 	}
 }
