@@ -147,6 +147,11 @@ def build(seed=None, qemu=False, nvram=False):
         ('effective-production-status-ap', u32(0)),
         ('certificate-security-mode', u32(1)),
         ('effective-security-mode-sep', u32(1)),
+        # iBoot puts the radios' MAC addresses here (from syscfg). Without them MobileGestalt's WifiAddress waits for
+        # an IONetworkController that never appears and times out, per query: installd's app scan (iOS 15 data
+        # migration) crawled (IOK trace 2026-12-04). Fixed, locally administered addresses, like serial-number below.
+        ('mac-address-wifi0', bytes([0x02, 0x4f, 0x50, 0x32, 0x00, 0x01])),
+        ('mac-address-bluetooth0', bytes([0x02, 0x4f, 0x50, 0x32, 0x00, 0x02])),
     ] + ([('nvram-bank-size', u32(0x2000)), ('nvram-proxy-data', nvram_bank(0x2000))] if nvram else []), [
         node('memory-map', [ph()]),
         node('asmb', [ph(), ('lp-sip0', u64(0x6f)), ('lp-sip1', u32(1))])

@@ -12,12 +12,16 @@ time zone link). None of its iOS 12.5.7 binary patches or daemon workarounds (ac
 FrontBoard, audio, MediaLibrary): those are tied to build 16H81 and would corrupt iOS 15 files. Each tweak comes back
 only when the phone's log shows iOS 15 needs it.
 
-Runs as a normal user like the iOS 12 tool (no sudo): files end up owned by the user running it (uid 501 on this Mac),
-which main's HFS maps to root on the phone (bsd/op2_hfs/core/hfs_catalog.c), exactly as for the iOS 12 image.
+Runs as root (sudo) and keeps Apple's owners: both images are mounted with ownership on, rsync -aH as root copies
+uid/gid, and the folders the tweaks add get their iOS owners (mobile = 501:501, everything else root). The iOS 15
+kernel's HFS shows owners as stored. (main's tool ran without sudo, so every file was the Mac user's uid 501, and its
+HFS mapped 501 to root; that made everything iOS's mobile user (also 501) creates root's, and iOS 15's _securityd and
+mobile daemons could not write their own folders: logs/daily-20261203-024629.log.) The output image is handed back to
+the user who ran sudo.
 
 Usage:
-  python3 tools/mkop2root15.py [IPSW_OR_DMG] [OUT_IMG] [SIZE_GB]
-  python3 tools/mkop2root15.py --tweak-only [IMG]     # re-apply the tweaks to an existing image (no copy)
+  sudo python3 tools/mkop2root15.py [IPSW_OR_DMG] [OUT_IMG] [SIZE_GB]
+  sudo python3 tools/mkop2root15.py --tweak-only [IMG]     # re-apply the tweaks to an existing image (no copy)
 Defaults:
   IPSW_OR_DMG = ~/Downloads/iPhone_5.5_15.6_19G71_Restore.ipsw (the root DMG is taken from it: 078-33950-077.dmg)
   OUT_IMG     = out/ios15-userdata.dmg   (generated, gitignored)
@@ -45,7 +49,8 @@ def run(cmd, check=True):
 
 
 def attach(path, readonly):
-    cmd = ['hdiutil', 'attach', '-plist', '-nobrowse', '-noautoopen'] + (['-readonly'] if readonly else []) + [path]
+    cmd = ['hdiutil', 'attach', '-plist', '-nobrowse', '-noautoopen', '-owners', 'on'] + \
+        (['-readonly'] if readonly else []) + [path]
     pl = plistlib.loads(subprocess.run(cmd, check=True, capture_output=True).stdout)
     for ent in pl.get('system-entities', []):
         if 'mount-point' in ent:
@@ -54,10 +59,39 @@ def attach(path, readonly):
 
 
 def safe_chown(path, uid, gid):
-    try:
-        os.chown(path, uid, gid)
-    except PermissionError:
-        pass
+    os.chown(path, uid, gid)    # runs as root: a failure is an error, not something to skip
+
+
+# (path, uid, gid) the image must have; Apple's owners, checked after every build/tweak run
+OWNER_CHECKS = [
+    ('sbin/launchd', 0, 0),
+    ('usr/libexec/securityd', 0, 0),
+    ('private/var/mobile', MOBILE_UID, MOBILE_GID),
+    ('private/var/mobile/Library/Preferences', MOBILE_UID, MOBILE_GID),
+]
+
+
+def check_owners(root):
+    bad = []
+    for p, uid, gid in OWNER_CHECKS:
+        st = os.lstat(os.path.join(root, p))
+        ok = (st.st_uid, st.st_gid) == (uid, gid)
+        print(f"  [OWNER] /{p}: {st.st_uid}:{st.st_gid} {'ok' if ok else f'WANT {uid}:{gid}'}")
+        if not ok:
+            bad.append(p)
+    kc = os.path.join(root, 'private/var/Keychains')
+    if os.path.isdir(kc):
+        st = os.lstat(kc)
+        print(f"  [OWNER] /private/var/Keychains: {st.st_uid}:{st.st_gid} mode {oct(st.st_mode & 0o7777)} (as in Apple's root)")
+    if bad:
+        sys.exit(f"wrong owners: {bad}")
+
+
+def give_back(path):
+    """hand the output image to the user who ran sudo, so the normal-user tools (flash_userdata.py) can use it"""
+    uid, gid = os.environ.get('SUDO_UID'), os.environ.get('SUDO_GID')
+    if uid and gid:
+        os.chown(path, int(uid), int(gid))
 
 
 # --- generic tweaks (from tools/mkop2root.py, unchanged in substance) ---
@@ -170,6 +204,70 @@ def tweak_audio(root):
           f"{os.path.isdir(os.path.join(off, 'VirtualAudio.plugin'))}")
 
 
+def tweak_prefs(root):
+    """
+    Accessibility preferences for a CPU-drawn UI (2026-12-05), as main's tools/rootfs_prefs.py does for iOS 12:
+    AssistiveTouch off (on iOS 15 its button and menu drew as grey/white blocks, the UI dropped to a third of its
+    frame rate and SpringBoard crashed once: logs/daily-20261205-102711.log), Reduce Transparency on
+    (EnhancedBackgroundContrastEnabled: CoreAnimation's software renderer cannot blur, so materials draw flat; solid
+    panels instead are also cheaper). Owner mobile, 0600, binary plist, as cfprefsd writes it.
+    """
+    pref = os.path.join(root, 'private/var/mobile/Library/Preferences/com.apple.Accessibility.plist')
+    data = {}
+    if os.path.exists(pref):
+        try:
+            data = plistlib.load(open(pref, 'rb'))
+        except Exception:
+            data = {}
+    data.update({'AssistiveTouchEnabled': False, 'EnhancedBackgroundContrastEnabled': True})
+    os.makedirs(os.path.dirname(pref), exist_ok=True)
+    with open(pref, 'wb') as f:
+        plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
+    safe_chown(pref, MOBILE_UID, MOBILE_GID)
+    os.chmod(pref, 0o600)
+    print(f"  [PREFS] com.apple.Accessibility: {data}")
+
+
+def tweak_gpu_slots(root):
+    """
+    GPU userland slots (2026-12-05), as main's tools/rootfs_g5.py: every file the GPU work iterates on gets a generous
+    zero-padded slot once, here, and later builds are copied over it in place on the phone (tools/op2hfs.py), with no
+    new files and no reflash. Zero padding after a Mach-O is harmless to dyld; an all-zero slot = not installed.
+      /System/Library/Extensions/OP2Metal.bundle   Info.plist, OP2Metal.clients, OP2Metal: the iOS 15 build
+                                                   (userland/OP2Metal/build-ios15.sh) in a 2 MiB slot
+      /usr/local/lib/op2mtl.dylib                  24 MiB: Mesa fd4 + AIR front end (main's tools/mesa-ios.sh, not
+                                                   built for iOS 15 yet: zeros until then; main's was 8.4 MB)
+    Nothing loads them until the kernel publishes the GPU service (OP2GPU, not ported to xnu-8020 yet).
+    """
+    MiB = 1 << 20
+
+    def slot(rel, size, src=None):
+        data = open(src, 'rb').read() if src and os.path.exists(src) else b''
+        if len(data) > size:
+            sys.exit(f"{src} is {len(data)} bytes; its slot is {size}")
+        path = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'wb') as f:
+            f.write(data)
+            f.write(b'\0' * (size - len(data)))
+        safe_chown(path, 0, 0)
+        os.chmod(path, 0o755)
+        print(f"  [GPU] /{rel}: {size}-byte slot" + (f" ({len(data)} bytes of {os.path.basename(src)})" if data else " (empty)"))
+
+    build = os.path.join(REPO_ROOT, 'out/op2metal-ios15/OP2Metal.bundle')
+    bundle = 'System/Library/Extensions/OP2Metal.bundle'
+    os.makedirs(os.path.join(root, bundle), exist_ok=True)
+    for f in ('Info.plist', 'OP2Metal.clients'):
+        src = os.path.join(build, f) if os.path.exists(os.path.join(build, f)) else os.path.join(REPO_ROOT, 'userland/OP2Metal', f)
+        shutil.copy(src, os.path.join(root, bundle, f))
+        safe_chown(os.path.join(root, bundle, f), 0, 0)
+        os.chmod(os.path.join(root, bundle, f), 0o644)
+    safe_chown(os.path.join(root, bundle), 0, 0)
+    os.chmod(os.path.join(root, bundle), 0o755)
+    slot(bundle + '/OP2Metal', 2 * MiB, os.path.join(build, 'OP2Metal'))
+    slot('usr/local/lib/op2mtl.dylib', 24 * MiB, os.path.join(REPO_ROOT, 'out/mesa-ios15/out/op2mtl.dylib'))
+
+
 def tweak_journal(root):
     """
     HFS+ journaling, as main's tools/rootfs-journal.sh does for the iOS 12 image. Every test boot ends with a reset
@@ -207,15 +305,21 @@ def tweak_only(img):
         tweak_preboot(mnt)
         tweak_keybag(mnt)
         tweak_audio(mnt)
+        tweak_prefs(mnt)
+        tweak_gpu_slots(mnt)
         tweak_journal(mnt)
         check_root(mnt)
+        check_owners(mnt)
         run(['sync'])
     finally:
         run(['hdiutil', 'detach', mnt, '-force'], check=False)
+    give_back(img)
     print(f"[SUCCESS] tweaks applied to {img}")
 
 
 def main():
+    if os.geteuid() != 0:
+        sys.exit("run with sudo: the image must keep Apple's file owners (see the header)")
     if len(sys.argv) > 1 and sys.argv[1] == '--tweak-only':
         return tweak_only(sys.argv[2] if len(sys.argv) > 2 else os.path.join(REPO_ROOT, 'out/ios15-userdata.dmg'))
     src = os.path.expanduser(sys.argv[1] if len(sys.argv) > 1 else '~/Downloads/iPhone_5.5_15.6_19G71_Restore.ipsw')
@@ -256,8 +360,11 @@ def main():
             tweak_preboot(dst_mnt)
             tweak_keybag(dst_mnt)
             tweak_audio(dst_mnt)
+            tweak_prefs(dst_mnt)
+            tweak_gpu_slots(dst_mnt)
             tweak_journal(dst_mnt)
             check_root(dst_mnt)
+            check_owners(dst_mnt)
             run(['sync'])
             print("  " + run(['df', '-h', dst_mnt]).stdout.strip().splitlines()[-1])
         finally:
@@ -269,6 +376,7 @@ def main():
             for f in os.listdir(tmpdir):
                 os.remove(os.path.join(tmpdir, f))
             os.rmdir(tmpdir)
+    give_back(out_img)
     # plain hdiutil create gives UDRW = a raw volume (CRawDiskImage), like ios12-userdata.dmg; the kernel needs that
     info = run(['hdiutil', 'imageinfo', out_img]).stdout
     fmt = [l.strip() for l in info.splitlines() if l.strip().startswith(('Format:', 'Partitioned:'))]
