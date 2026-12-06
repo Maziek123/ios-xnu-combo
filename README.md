@@ -1,4 +1,4 @@
-# iOS on OnePlus 2
+# iOS 12 on OnePlus 2
 
 Apple **iOS 12.5.7** (`16H81`, built for the iPhone 6 Plus, `n56ap`) running on a **OnePlus 2** (`ONE A2003`,
 Qualcomm Snapdragon 810 / MSM8994) through a custom port of Apple's open-source XNU kernel. The phone boots from
@@ -140,7 +140,7 @@ See [docs/SETUP.md](docs/SETUP.md) for the full replication guide (file placemen
   adapted from. Their licence is kept as `userland/op2gpu/LICENSE-hakios`. The RTC step 2 design (RTC + saved
   offset, never backwards; build time as the floor) follows HakiOS's commits `6d5139e9` and `5cfba6b0`.
 * **[Mesa](https://mesa3d.org)** (MIT) — freedreno, ir3, NIR. Fetched and patched at build time, not vendored.
-* **Qualcomm's KGSL** (GPL, in the OnePlus kernel source) — read as the reference for the A430 bring-up sequence.
+* **Linux / Qualcomm's KGSL** (GPL, in the OnePlus kernel source) — read as the reference for the A430 bring-up sequence.
 * **Linux ath10k** (ISC) — the copy-engine, diagnostic-window and BMI code in `OP2Ath10k.cpp` is ported from
   `drivers/net/wireless/ath/ath10k`; the Atheros/Qualcomm copyright lines and the ISC permission notice are kept in
   that file. The PCIe and Wi-Fi power sequences were read from Qualcomm's `pci-msm.c` and `cnss.c` (GPL, OnePlus
