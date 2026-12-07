@@ -162,6 +162,7 @@ op2_trace(const char *fmt, ...)
 static struct { OP2MTL_CALLS(X) } M;
 #undef X
 static op2mtl_device *gMtl;   /* NULL: no GPU, the CPU stubs */
+static void *gMtlHandle;      /* op2mtl.dylib, opened RTLD_LOCAL: look its extra symbols up here */
 /*
  * op2mtl encodes straight into one Gallium context: a render pass must not interleave with another thread's
  * pass, nor a commit land in the middle of one. Held from renderCommandEncoder to endEncoding, and around
@@ -189,6 +190,7 @@ static void
 mtlOpen(void)
 {
 	void *h = dlopen("/usr/local/lib/op2mtl.dylib", RTLD_NOW | RTLD_LOCAL);
+	gMtlHandle = h;
 	if (!h) {
 		const char *e = dlerror();
 		op2_trace("G op2mtl not loaded (CPU stubs): %.80s", e ? e : "?");
@@ -382,12 +384,23 @@ sampleThreads(const char *why)
 static void *
 watchdogThread(__unused void *arg)
 {
-	unsigned samples = 0;
+	unsigned samples = 0, periodic = 0, elapsed = 0;
 	BOOL idleSampled = NO;
-	while (samples < 3) {
+	while (samples < 3 || periodic < 5) {
 		sleep(5);
+		elapsed += 5;
 		uint64_t t = gBusySince, lp = gLastPipelineAt;
 		char why[100];
+		/* iOS 15: also every 40 s from 90 s on (5 times), whatever the state: a thread spinning at full CPU
+		 * after the first frames (2026-12-05, presents 3-12 a minute) showed nowhere else */
+		if (periodic < 5 && elapsed >= 90 && (elapsed - 90) % 40 == 0) {
+			snprintf(why, sizeof why, "periodic %u s, %u commits", elapsed, gCommitsSeen);
+			sampleThreads(why);
+			periodic++;
+			continue;
+		}
+		if (samples >= 3)
+			continue;
 		if (t && msSince(t) > 20000) {
 			snprintf(why, sizeof why, "stuck %.0f s in %s", msSince(t) / 1000, gBusyWhat ? gBusyWhat : "?");
 			sampleThreads(why);
@@ -426,11 +439,94 @@ deviceTargetDeviceInfo(__unused id self, __unused SEL _cmd)
 static Protocol *gProtocols[128];
 static unsigned gProtocolCount = 0;
 
+/*
+ * Inherited-method trace (iOS 15 bring-up). Our classes subclass Apple's _MTL* classes, so a Metal method we do
+ * not override runs Apple's code silently (newPipelineLibraryWithFilePath:error: crashed that way). Each inherited
+ * method of a Metal.framework base class is pointed at _objc_msgForward; forwardInvocation: logs it once
+ * ("inherited -[cls sel]") and runs Apple's implementation unchanged. OP2MTL_NOTRACE=1 in the environment: off.
+ */
+@interface NSInvocation (OP2Private)
+- (void)invokeUsingIMP:(IMP)imp;
+@end
+
+#define OP2_TRACE_MAX 512
+static struct op2Traced {
+	Class cls;
+	SEL sel;
+	IMP imp;
+	const char *types;
+	int logged;
+} gTraced[OP2_TRACE_MAX];
+static unsigned gTracedCount;
+
+static struct op2Traced *
+tracedFor(Class cls, SEL sel)
+{
+	for (Class c = cls; c != Nil; c = class_getSuperclass(c))
+		for (unsigned i = 0; i < gTracedCount; i++)
+			if (gTraced[i].cls == c && gTraced[i].sel == sel)
+				return &gTraced[i];
+	return NULL;
+}
+
+static int
+traceSkip(const char *n)
+{
+	static const char *const skip[] = { "init", "dealloc", ".cxx", "retain", "release", "autorelease", "_try",
+		"_is", "allowsWeak", "class", "respondsToSelector:", "conformsToProtocol:", "isKindOfClass:",
+		"isMemberOfClass:", "methodSignatureForSelector:", "forwardInvocation:", "description", "debugDescription",
+		"hash", "isEqual:", "zone", "self", "copy", "mutableCopy", "finalize", "supportsFamily:", NULL };
+	for (unsigned i = 0; skip[i]; i++)
+		if (strncmp(n, skip[i], strlen(skip[i])) == 0)
+			return 1;
+	return 0;
+}
+
+static void
+traceInherited(Class cls)
+{
+	if (cls == Nil || getenv("OP2MTL_NOTRACE"))
+		return;
+	unsigned added = 0;
+	for (Class c = class_getSuperclass(cls); c != Nil; c = class_getSuperclass(c)) {
+		const char *img = class_getImageName(c);
+		if (img == NULL || strstr(img, "Metal.framework") == NULL)
+			break;
+		unsigned n = 0;
+		Method *ms = class_copyMethodList(c, &n);
+		for (unsigned i = 0; i < n && gTracedCount < OP2_TRACE_MAX; i++) {
+			SEL sel = method_getName(ms[i]);
+			const char *name = sel_getName(sel);
+			const char *types = method_getTypeEncoding(ms[i]);
+			if (types == NULL || traceSkip(name))
+				continue;
+			/* only selectors the class still inherits (not ours, not already traced) */
+			if (class_getMethodImplementation(cls, sel) != method_getImplementation(ms[i]))
+				continue;
+			@try {
+				if ([NSMethodSignature signatureWithObjCTypes:types] == nil)
+					continue;
+			} @catch (id e) {
+				continue;
+			}
+			gTraced[gTracedCount++] = (struct op2Traced){ cls, sel, method_getImplementation(ms[i]), types, 0 };
+			class_addMethod(cls, sel, _objc_msgForward, types);
+			added++;
+		}
+		free(ms);
+	}
+	op2_log(@"trace: %s: %u inherited Metal methods traced", class_getName(cls), added);
+}
+
+static NSMethodSignature *deviceMethodSignature(id self, SEL _cmd, SEL selector);
+
 static id
 deviceMethodSignature(id self, SEL _cmd, SEL selector)
 {
-	(void)self;
 	(void)_cmd;
+	struct op2Traced *t = tracedFor(object_getClass(self), selector);
+	if (t != NULL)
+		return [NSMethodSignature signatureWithObjCTypes:t->types];
 	for (unsigned i = 0; i < gProtocolCount; i++) {
 		struct objc_method_description desc = protocol_getMethodDescription(gProtocols[i], selector, NO, YES);
 		if (desc.name == NULL) {
@@ -449,6 +545,16 @@ deviceForwardInvocation(id self, SEL _cmd, NSInvocation *invocation)
 	SEL sel = [invocation selector];
 	NSMethodSignature *sig = [invocation methodSignature];
 	NSUInteger retLen = [sig methodReturnLength];
+
+	struct op2Traced *t = tracedFor(object_getClass(self), sel);
+	if (t != NULL) {
+		if (!t->logged) {
+			t->logged = 1;
+			op2_log(@"inherited -[%s %s] %s", object_getClassName(self), sel_getName(sel), t->types);
+		}
+		[invocation invokeUsingIMP:t->imp];
+		return;
+	}
 
 	op2_log(@"unimpl -[%s %s] ret %lu", object_getClassName(self), sel_getName(sel), (unsigned long)retLen);
 
@@ -1049,6 +1155,64 @@ textureOf(id self)
 	return slot ? (struct op2_texture *)*slot : NULL;
 }
 
+/*
+ * iOS 15: CoreAnimation renders into its own offscreen texture and blits the result into the display surface with
+ * copyFromTexture:...; this was unimplemented, so the display surfaces stayed black (2026-12-05: 3226 GPU frames,
+ * Apple logo kept on screen). GPU copy through op2mtl_texture_copy (resource_copy_region), else read + replace on
+ * the CPU.
+ */
+static bool (*gTexCopy)(op2mtl_texture *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, op2mtl_texture *, uint32_t,
+                        uint32_t, uint32_t);
+
+static void
+blitCopyTexture(__unused id self, __unused SEL _cmd, id src, unsigned long srcSlice, unsigned long srcLevel,
+                MTLOrigin srcOrigin, MTLSize size, id dst, unsigned long dstSlice, unsigned long dstLevel,
+                MTLOrigin dstOrigin)
+{
+	struct op2_texture *s = textureOf(src), *d = textureOf(dst);
+	static unsigned sLogged, sFailed;
+	(void)srcSlice; (void)dstSlice;
+	if (!s || !d || !s->gpu || !d->gpu || !size.width || !size.height) {
+		if (sFailed++ < 8)
+			op2_log(@"G blit copy skipped: texture not on the GPU (%p %p)", s ? s->gpu : NULL, d ? d->gpu : NULL);
+		return;
+	}
+	static int looked;
+	if (!looked) {
+		gTexCopy = gMtlHandle ? dlsym(gMtlHandle, "op2mtl_texture_copy") : NULL;
+		looked = 1;
+	}
+	bool ok = false;
+	if (gTexCopy)
+		ok = gTexCopy(s->gpu, (uint32_t)srcLevel, (uint32_t)srcOrigin.x, (uint32_t)srcOrigin.y, (uint32_t)size.width,
+		              (uint32_t)size.height, d->gpu, (uint32_t)dstLevel, (uint32_t)dstOrigin.x, (uint32_t)dstOrigin.y);
+	if (!ok) {
+		size_t bpr = (size_t)size.width * 8;   /* room for 8-byte pixels */
+		void *tmp = malloc(bpr * size.height);
+		if (tmp) {
+			ok = M.texture_read(s->gpu, (uint32_t)srcLevel, (uint32_t)srcOrigin.x, (uint32_t)srcOrigin.y,
+			                    (uint32_t)size.width, (uint32_t)size.height, tmp, bpr) &&
+			     M.texture_replace(d->gpu, (uint32_t)dstLevel, (uint32_t)dstOrigin.x, (uint32_t)dstOrigin.y,
+			                       (uint32_t)size.width, (uint32_t)size.height, tmp, bpr);
+			free(tmp);
+		}
+	}
+	if (sLogged++ < 6 || !ok)
+		op2_log(@"G blit copy %lux%lu fmt %lu -> %lu (%s): %s", (unsigned long)size.width, (unsigned long)size.height,
+		        (unsigned long)s->pixelFormat, (unsigned long)d->pixelFormat, gTexCopy ? "GPU" : "CPU",
+		        ok ? "ok" : M.last_error());
+}
+
+static void
+blitCopyTextureWhole(id self, SEL _cmd, id src, id dst)
+{
+	struct op2_texture *s = textureOf(src);
+	if (!s)
+		return;
+	blitCopyTexture(self, _cmd, src, 0, 0, (MTLOrigin){ 0, 0, 0 }, (MTLSize){ s->width, s->height, 1 }, dst, 0, 0,
+	                (MTLOrigin){ 0, 0, 0 });
+}
+
 static id
 textureDevice(id self, __unused SEL _cmd)
 {
@@ -1624,7 +1788,7 @@ fcSize(NSUInteger t)
 }
 
 static void
-fcStore(id obj, const void *v, NSUInteger type, NSUInteger index)
+fcStore(id obj, const void *v, NSUInteger type, NSUInteger index, const char *name)
 {
 	if (!obj || !v)
 		return;
@@ -1636,6 +1800,8 @@ fcStore(id obj, const void *v, NSUInteger type, NSUInteger index)
 	struct op2mtl_constant c;
 	memset(&c, 0, sizeof c);
 	c.index = (uint32_t)index;
+	if (name)
+		strlcpy(c.name, name, sizeof c.name);
 	unsigned sz = fcSize(type);
 	if (sz > sizeof c.bits) {
 		op2_log(@"G function constant %lu: type %lu is %u bytes, only 8 kept", (unsigned long)index,
@@ -1646,7 +1812,7 @@ fcStore(id obj, const void *v, NSUInteger type, NSUInteger index)
 	struct op2mtl_constant *a = d.mutableBytes;
 	NSUInteger n = d.length / sizeof c;
 	for (NSUInteger i = 0; i < n; i++)
-		if (a[i].index == c.index) {
+		if (name ? (a[i].index == OP2MTL_FC_BY_NAME && !strcmp(a[i].name, c.name)) : a[i].index == c.index) {
 			a[i] = c;
 			return;
 		}
@@ -1656,7 +1822,7 @@ fcStore(id obj, const void *v, NSUInteger type, NSUInteger index)
 static void
 fcSetIndex(id self, SEL cmd, const void *v, NSUInteger type, NSUInteger index)
 {
-	fcStore(self, v, type, index);
+	fcStore(self, v, type, index, NULL);
 	((void (*)(id, SEL, const void *, NSUInteger, NSUInteger))gFCSetIndex)(self, cmd, v, type, index);
 }
 
@@ -1665,14 +1831,16 @@ fcSetRange(id self, SEL cmd, const void *v, NSUInteger type, NSRange r)
 {
 	unsigned sz = fcSize(type);
 	for (NSUInteger i = 0; v && i < r.length; i++)
-		fcStore(self, (const uint8_t *)v + i * sz, type, r.location + i);
+		fcStore(self, (const uint8_t *)v + i * sz, type, r.location + i, NULL);
 	((void (*)(id, SEL, const void *, NSUInteger, NSRange))gFCSetRange)(self, cmd, v, type, r);
 }
 
 static void
 fcSetName(id self, SEL cmd, const void *v, NSUInteger type, NSString *name)
 {
-	op2_log(@"G function constant set by name %@: not passed to the GPU", name);
+	/* passed by name; op2mtl looks the index up in each function's air.function_constants */
+	fcStore(self, v, type, OP2MTL_FC_BY_NAME, [name UTF8String]);
+	op2_log(@"G function constant set by name %@ (passed by name)", name);
 	((void (*)(id, SEL, const void *, NSUInteger, NSString *))gFCSetName)(self, cmd, v, type, name);
 }
 
@@ -2077,6 +2245,8 @@ struct op2_encoder {
 	__unsafe_unretained id pipeline;
 	__unsafe_unretained id buf[2][OP2MTL_MAX_BUFFERS];   /* stage 0 vertex, 1 fragment: for offsets + trace */
 	NSUInteger off[2][OP2MTL_MAX_BUFFERS];
+	op2mtl_texture *att0;     /* 2026-12-05 diagnostic: colour 0, read back at endEncoding for the first passes */
+	unsigned att0w, att0h, passNo, drawsAtBegin;
 };
 
 /* one whole frame logged, draw by draw (round fable-22: icons and dock missing under metal=2): the first commit
@@ -2160,6 +2330,34 @@ commandBufferRenderEncoder(id self, __unused SEL _cmd, MTLRenderPassDescriptor *
 		                                          .clear = { cc.red, cc.green, cc.blue, cc.alpha } };
 		if (i == 0 && t->iosurface && t->width >= 640)
 			captureNote(t->gpu, (unsigned)t->width, (unsigned)t->height);
+		/* 2026-12-05: the display surfaces stay all zero although CA draws; where does each pass render? */
+		{
+			static unsigned sPassN;
+			unsigned pn = ++sPassN;
+			if (pn <= 60 || pn % 200 == 0) {
+				id rt = a.resolveTexture;
+				struct op2_texture *rtt = rt ? textureOf(rt) : NULL;
+				op2_log(@"G pass %u c%u: col%u %lux%lu fmt %lu%s%s load %lu store %lu clear %.2f,%.2f,%.2f,%.2f "
+				        "samples %lu resolve %s%lux%lu",
+				        pn, gStat.commits + 1, i, (unsigned long)t->width, (unsigned long)t->height,
+				        (unsigned long)t->pixelFormat, t->iosurface ? " IOSurface" : "",
+				        t->iosurface ? [[NSString stringWithFormat:@" #%u", IOSurfaceGetID((IOSurfaceRef)t->iosurface)] UTF8String] : "",
+				        (unsigned long)a.loadAction, (unsigned long)a.storeAction, cc.red, cc.green, cc.blue, cc.alpha,
+				        (unsigned long)[(id<MTLTexture>)tex sampleCount], rt ? "" : "-", rtt ? (unsigned long)rtt->width : 0UL,
+				        rtt ? (unsigned long)rtt->height : 0UL);
+			}
+		}
+		/* 2026-12-07: every colour attachment of the first 40 passes, storage mode included (op2_log above drops
+		 * col1.. as repeats of col0: digits do not count there) */
+		{
+			static unsigned sAttN;
+			if (sAttN < 160) {
+				sAttN++;
+				op2_trace("A c%u col%u %lux%lu fmt %lu sm %lu%s load %lu", gStat.commits + 1, i,
+				          (unsigned long)t->width, (unsigned long)t->height, (unsigned long)t->pixelFormat,
+				          (unsigned long)t->storageMode, t->iosurface ? " ios" : "", (unsigned long)a.loadAction);
+			}
+		}
 		any = YES;
 	}
 	if (!any)
@@ -2178,6 +2376,17 @@ commandBufferRenderEncoder(id self, __unused SEL _cmd, MTLRenderPassDescriptor *
 				return enc;
 			}
 			usleep(1000);
+		}
+	}
+	{
+		static unsigned sEncN;
+		e->passNo = ++sEncN;
+		e->drawsAtBegin = gStat.draws;
+		struct op2_texture *t0 = rpd.colorAttachments[0].texture ? textureOf(rpd.colorAttachments[0].texture) : NULL;
+		if (t0 && t0->gpu && e->passNo <= 24) {
+			e->att0 = t0->gpu;
+			e->att0w = (unsigned)t0->width;
+			e->att0h = (unsigned)t0->height;
 		}
 	}
 	busyBegin("a render pass");   /* until endEncoding */
@@ -2207,7 +2416,20 @@ static void
 renderEndEncoding(id self, SEL _cmd)
 {
 	void **slot = stateOf(self);
-	encoderClose(slot ? (struct op2_encoder *)*slot : NULL);
+	struct op2_encoder *ee = slot ? (struct op2_encoder *)*slot : NULL;
+	op2mtl_texture *rb = ee && ee->gpu ? ee->att0 : NULL;
+	unsigned rbw = ee ? ee->att0w : 0, rbh = ee ? ee->att0h : 0, rbn = ee ? ee->passNo : 0;
+	unsigned rbd = ee ? gStat.draws - ee->drawsAtBegin : 0;
+	encoderClose(ee);
+	if (rb && rbw && rbh) {
+		uint32_t px[4] = { 0, 0, 0, 0 };
+		unsigned xs[4] = { 0, rbw / 2, rbw / 4, rbw - 1 }, ys[4] = { 0, rbh / 2, rbh / 4, rbh - 1 };
+		bool ok = true;
+		for (unsigned k = 0; k < 4; k++)
+			ok = M.texture_read(rb, 0, xs[k], ys[k], 1, 1, &px[k], 4) && ok;
+		op2_trace("R pass %u (%ux%u, %u draws): %s %08x %08x %08x %08x", rbn, rbw, rbh, rbd, ok ? "read" : "FAILED",
+		          px[0], px[1], px[2], px[3]);
+	}
 	struct objc_super sup = { self, class_getSuperclass(gRenderEncoderClass) };
 	if (class_respondsToSelector(class_getSuperclass(gRenderEncoderClass), _cmd))
 		((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
@@ -2561,6 +2783,20 @@ captureMaybe(unsigned commit)
 		unsigned hw = w / 2, hh = h / 2;
 		uint32_t *half = malloc((size_t)hw * hh * 4);
 		if (full && half && M.texture_read(t, 0, 0, 0, w, h, full, (size_t)w * 4)) {
+			/* 2026-12-05: the kernel reads the display surfaces as all zero; what does the GPU's own view hold? */
+			unsigned rgb = 0, alpha = 0;
+			uint32_t maxv = 0;
+			for (unsigned i = 0; i < w * h; i += 16) {
+				uint32_t v = full[i];
+				if (v & 0x00ffffff)
+					rgb++;
+				else if (v)
+					alpha++;
+				if ((v & 0x00ffffff) > maxv)
+					maxv = v & 0x00ffffff;
+			}
+			op2_trace("C capture view: commit %u %ux%u: rgb %u alpha-only %u of %u, max 0x%06x", commit, w, h, rgb,
+			          alpha, w * h / 16, maxv);
 			for (unsigned y = 0; y < hh; y++)
 				for (unsigned x = 0; x < hw; x++)
 					half[y * hw + x] = full[(y * 2) * w + x * 2];
@@ -2628,7 +2864,7 @@ gpuCommit(void)
 	if (!sFirstCommitAt)
 		sFirstCommitAt = mach_absolute_time();
 	/* from commit 1000: the home screen with its dock (round fable-27 was there by commit 1282) */
-	if (gFrameTraceOn == 1 && gFrameTrace == 2 && gFrameTraceN == 0 && gStat.commits >= 1000) {
+	if (gFrameTraceOn == 1 && gFrameTrace == 2 && gFrameTraceN == 0 && gStat.commits >= 5) {   /* 2026-12-05: was 1000; early iOS 15 frames are already empty */
 		gFrameTraceOn = 2;
 		gFrameTrace = 1;   /* from the next command buffer on */
 	}
@@ -2936,6 +3172,14 @@ shownToThisProcess(void)
 				setenv("OP2MTL_FBCOPY", "1", 1);
 			if ((v / 10) & 8)   /* metal=83: metal=3 + the whole-frame draw trace (first 300 draws) */
 				gFrameTraceOn = 1;
+			if ((v / 10) & 16)  /* metal=163: every fragment's colour 0 forced to magenta (op2mtl solid_fragment) */
+				setenv("OP2MTL_SOLID", "1", 1);
+			if ((v / 10) & 32)  /* metal=483: + clip position from attribute 0 in pixels, CA's matrix skipped */
+				setenv("OP2MTL_SOLIDPOS", "1", 1);
+			if ((v / 10) & 64)  /* metal=803: + clip position from the vertex number (index fetch only) */
+				setenv("OP2MTL_SOLIDVID", "1", 1);
+			if ((v / 10) & 128) /* metal=2083: + colour attachment 0 only, no blending, RGBA written */
+				setenv("OP2MTL_SOLIDRT", "1", 1);
 		}
 	}
 
@@ -3191,6 +3435,23 @@ installHomeGestureFixes(void)
 	}
 }
 
+/*
+ * iOS 15: QuartzCore (CA::OGL::new_metal_context) asks the device for a pipeline library
+ * (newPipelineLibraryWithFilePath:error:). The inherited _MTLDevice method builds
+ * MTLPipelineDescriptions from internal device state that OP2MetalDevice does not have and
+ * crashes (Metal+0x2f72c). Answer "no library": CA then compiles its pipelines itself, as it
+ * does when the library is disabled for frame capture.
+ */
+static id
+deviceNewPipelineLibrary(id self, SEL _cmd, id path, NSError **error)
+{
+	(void)self; (void)_cmd;
+	op2_log(@"newPipelineLibraryWithFilePath:%@ -> nil (no pipeline library)", path);
+	if (error != NULL)
+		*error = [NSError errorWithDomain:@"OP2Metal" code:1 userInfo:nil];
+	return nil;
+}
+
 __attribute__((constructor)) static void
 registerOP2Metal(void)
 {
@@ -3269,6 +3530,7 @@ registerOP2Metal(void)
 	class_addMethod(device, sel_registerName("maxFramebufferWidth"), (IMP)deviceMaxTextureDimension2D, "Q@:");
 	class_addMethod(device, sel_registerName("maxFramebufferHeight"), (IMP)deviceMaxTextureDimension2D, "Q@:");
 
+	class_addMethod(device, sel_registerName("newPipelineLibraryWithFilePath:error:"), (IMP)deviceNewPipelineLibrary, "@@:@^@");
 	class_addMethod(device, sel_registerName("newCommandQueue"), (IMP)deviceNewQueue, "@@:");
 	class_addMethod(device, sel_registerName("newCommandQueueWithMaxCommandBufferCount:"), (IMP)deviceNewQueueMax, "@@:Q");
 
@@ -3347,6 +3609,11 @@ registerOP2Metal(void)
 	if (gBlitEncoderClass) {
 		class_addMethod(gBlitEncoderClass, sel_registerName("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"), (IMP)blitCopyBuffer, "v@:@Q@QQ");
 		class_addMethod(gBlitEncoderClass, sel_registerName("fillBuffer:range:value:"), (IMP)blitFillBuffer, "v@:@{_NSRange=QQ}C");
+		class_addMethod(gBlitEncoderClass,
+		    sel_registerName("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"),
+		    (IMP)blitCopyTexture, "v@:@QQ{MTLOrigin=QQQ}{MTLSize=QQQ}@QQ{MTLOrigin=QQQ}");
+		class_addMethod(gBlitEncoderClass, sel_registerName("copyFromTexture:toTexture:"), (IMP)blitCopyTextureWhole,
+		    "v@:@@");
 		class_addMethod(gBlitEncoderClass, sel_registerName("endEncoding"), (IMP)blitEndEncoding, "v@:");
 		objc_registerClassPair(gBlitEncoderClass);
 	}
@@ -3501,4 +3768,9 @@ registerOP2Metal(void)
 			class_addMethod(device, sel_registerName(gStubSpecs[i].selector), (IMP)stubFactory, "@@:@");
 		}
 	}
+
+	Class traced[] = { device, gQueueClass, gCommandBufferClass, gBlitEncoderClass, gRenderEncoderClass,
+		gTextureClass, gPipelineClass, gBufferClass, gLibraryClass, gFunctionClass };
+	for (unsigned i = 0; i < sizeof(traced) / sizeof(traced[0]); i++)
+		traceInherited(traced[i]);
 }

@@ -25,7 +25,7 @@ extern "C" {
 #define OP2MTL_MAX_ATTRIBS 16
 #define OP2MTL_MAX_BUFFERS 31
 #define OP2MTL_MAX_COLOR 4
-#define OP2MTL_MAX_FC 32
+#define OP2MTL_MAX_FC 64   /* fixed_frag_lph_cph declares 58; backboardd sets 42+ by name (32 dropped the image constants) */
 
 typedef struct op2mtl_device op2mtl_device;
 typedef struct op2mtl_library op2mtl_library;
@@ -51,10 +51,12 @@ OP2MTL_API op2mtl_library *op2mtl_library_new(op2mtl_device *dev, const void *da
 OP2MTL_API bool op2mtl_library_has(op2mtl_library *lib, const char *function);
 OP2MTL_API void op2mtl_library_free(op2mtl_library *lib);
 
-struct op2mtl_constant {          /* one MTLFunctionConstantValues entry, by index */
-   uint32_t index;
+struct op2mtl_constant {          /* one MTLFunctionConstantValues entry, by index (or by name) */
+   uint32_t index;                /* OP2MTL_FC_BY_NAME: look `name` up in the function's air.function_constants */
    uint64_t bits;                 /* the value's bits, as Metal stores them (bool/int/uint/float/half) */
+   char name[48];                 /* setConstantValue:type:withName: (iOS 15's QuartzCore sets them this way) */
 };
+#define OP2MTL_FC_BY_NAME 0xffffffffu
 
 struct op2mtl_function {
    op2mtl_library *library;
@@ -116,6 +118,10 @@ OP2MTL_API bool op2mtl_texture_replace(op2mtl_texture *tex, uint32_t level, uint
                                        uint32_t w, uint32_t h, const void *bytes, size_t bytes_per_row);
 OP2MTL_API bool op2mtl_texture_read(op2mtl_texture *tex, uint32_t level, uint32_t x, uint32_t y,
                                     uint32_t w, uint32_t h, void *bytes, size_t bytes_per_row);
+/* GPU copy of a region between textures of the same block size (MTLBlitCommandEncoder copyFromTexture:...) */
+OP2MTL_API bool op2mtl_texture_copy(op2mtl_texture *src, uint32_t src_level, uint32_t src_x, uint32_t src_y,
+                                    uint32_t w, uint32_t h, op2mtl_texture *dst, uint32_t dst_level, uint32_t dst_x,
+                                    uint32_t dst_y);
 OP2MTL_API void op2mtl_texture_free(op2mtl_texture *tex);
 
 struct op2mtl_sampler_desc {      /* MTLSamplerDescriptor */

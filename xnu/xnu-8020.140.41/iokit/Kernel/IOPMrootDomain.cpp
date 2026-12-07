@@ -550,7 +550,17 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
 #endif /* !defined(XNU_TARGET_OS_OSX) */
 
 static uint32_t         gNoIdleFlag = 0;
+/*
+ * OP2 (as on main's iOS 12 kernel, from hakios): the system does not sleep. There is nothing to sleep into and
+ * nothing that would wake it; on iOS 15 a system sleep at ~295 s ran IOCPUSleepKernel on CPU 1 and panicked
+ * ("IOCPU.cpp:270 Assertion failed: cpu_number() == master_cpu", 2026-12-05). Refused at the policy gate
+ * (checkSystemSleepAllowed). Boot-arg syssleep=1 gives the old behaviour back.
+ */
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+static uint32_t         gSleepDisabledFlag = 1;
+#else
 static uint32_t         gSleepDisabledFlag = 0;
+#endif
 static uint32_t         gSwdPanic = 1;
 static uint32_t         gSwdSleepTimeout = 0;
 static uint32_t         gSwdWakeTimeout = 0;
@@ -1573,6 +1583,12 @@ IOPMrootDomain::start( IOService * nub )
 #endif /* DEVELOPMENT || DEBUG */
 
 	PE_parse_boot_argn("noidle", &gNoIdleFlag, sizeof(gNoIdleFlag));
+	{
+		uint32_t syssleep = 0;
+		if (PE_parse_boot_argn("syssleep", &syssleep, sizeof(syssleep)) && syssleep) {
+			gSleepDisabledFlag = 0;
+		}
+	}
 	PE_parse_boot_argn("swd_sleeptimeout", &gSwdSleepTimeout, sizeof(gSwdSleepTimeout));
 	PE_parse_boot_argn("swd_waketimeout", &gSwdWakeTimeout, sizeof(gSwdWakeTimeout));
 	PE_parse_boot_argn("swd_timeout", &gSwdSleepWakeTimeout, sizeof(gSwdSleepWakeTimeout));

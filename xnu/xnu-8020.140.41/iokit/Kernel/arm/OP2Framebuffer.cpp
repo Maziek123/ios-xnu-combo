@@ -1644,8 +1644,19 @@ op2_fb_sample_nz_fast(OP2Surface *s, uint32_t cap)
 	    (uint64_t)s->offset + (uint64_t)s->height * s->bytesPerRow > s->memory->getLength()) {
 		return 0;
 	}
+	/*
+	 * GPU path (metal>=2): the GPU writes the surface's pages behind the CPU's caches, and this check runs before the
+	 * copy's op2_civac, so it read stale lines (zeros): every GPU frame looked empty and the boot splash was kept
+	 * (2026-12-05, 2256 GPU frames, Apple logo on screen). Clean+invalidate each sampled line first.
+	 */
+	bool gpu = op2_gpu_renders();
 	for (uint32_t y = 0; y < s->height; y += 32) {
 		const uint32_t *row = (const uint32_t *)(psrc + s->offset + (uint64_t)y * s->bytesPerRow);
+		if (gpu) {
+			for (uint32_t x = 0; x < s->width; x += 32)
+				__asm__ volatile("dc civac, %0" : : "r"(&row[x]) : "memory");
+			__asm__ volatile("dsb sy" ::: "memory");
+		}
 		for (uint32_t x = 0; x < s->width; x += 32) {
 			if ((row[x] & 0x00ffffff) != 0 && ++nz >= cap) {
 				return nz;
@@ -2110,6 +2121,33 @@ AppleCLCD::present(const uint8_t *rec)
 		if (++sPreserveLog <= 5 || (sPreserveLog % 60) == 0) {
 			IOLog("OP2 FB: preserving display (surface %u has no RGB pixels, non_zero=%d)\n",
 			    shown_id, (int)sHasNonZeroUI);
+			/*
+			 * GPU path diagnostic (2026-12-05): GPU frames always looked empty. Clean+invalidate the whole surface
+			 * and count densely (every 4th pixel of every 4th row): RGB set, alpha-only, and the largest value.
+			 */
+			uintptr_t ps = s->kernelAddress();
+			if (op2_gpu_renders() && ps != 0 && s->memory != NULL && s->bytesPerElement == 4 &&
+			    (uint64_t)s->offset + (uint64_t)s->height * s->bytesPerRow <= s->memory->getLength()) {
+				op2_civac((vm_offset_t)(ps + s->offset), (vm_size_t)s->height * s->bytesPerRow);
+				uint32_t rgb = 0, alpha = 0, maxv = 0, firsty = 0xffffffff;
+				for (uint32_t y = 0; y < s->height; y += 4) {
+					const uint32_t *row = (const uint32_t *)(ps + s->offset + (uint64_t)y * s->bytesPerRow);
+					for (uint32_t x = 0; x < s->width; x += 4) {
+						uint32_t v = row[x];
+						if (v & 0x00ffffff) {
+							rgb++;
+							if (firsty == 0xffffffff)
+								firsty = y;
+						} else if (v) {
+							alpha++;
+						}
+						if ((v & 0x00ffffff) > maxv)
+							maxv = v & 0x00ffffff;
+					}
+				}
+				IOLog("OP2 FB: GPU surface %u dense check: rgb %u alpha-only %u of %u, max 0x%06x, first rgb row %d\n",
+				    shown_id, rgb, alpha, (s->height / 4) * (s->width / 4), maxv, (int)firsty);
+			}
 		}
 		if (s != fSurface) {
 			s->release();

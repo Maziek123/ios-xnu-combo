@@ -98,6 +98,11 @@ pixel_format(uint32_t f)
    case 71:  return PIPE_FORMAT_R8G8B8A8_SRGB;
    case 80:  return PIPE_FORMAT_B8G8R8A8_UNORM;
    case 81:  return PIPE_FORMAT_B8G8R8A8_SRGB;
+   case 43:  return PIPE_FORMAT_B5G5R5A1_UNORM;   /* BGR5A1Unorm */
+   /* iOS 15 asks for the extended-range (XR) formats: 552/553 BGRA10_XR(_sRGB), 554/555 BGR10_XR(_sRGB), 550/551
+    * private XR variants. The A430 has no XR; 8-bit BGRA storage keeps the standard range (first step). */
+   case 550: case 552: case 554: return PIPE_FORMAT_B8G8R8A8_UNORM;
+   case 551: case 553: case 555: return PIPE_FORMAT_B8G8R8A8_SRGB;
    case 90:  return PIPE_FORMAT_R10G10B10A2_UNORM;
    case 115: return PIPE_FORMAT_R16G16B16A16_FLOAT;
    case 125: return PIPE_FORMAT_R32G32B32A32_FLOAT;
@@ -329,7 +334,12 @@ struct op2mtl_device {
    struct pipe_screen *screen;
    struct pipe_context *pipe;
    const nir_shader_compiler_options *nir_opts[STAGES];
-   void *dsa, *rast[2];               /* rasterizer without / with scissor */
+   void *dsa, *rast[3];               /* rasterizer without / with scissor; [2] OP2MTL_SOLID: no scissor, no z clip */
+   bool solid;                        /* OP2MTL_SOLID (metal=163): magenta, full viewport, rast[2] */
+   bool solid_rt;                     /* OP2MTL_SOLIDRT (metal=2083): colour 0 only, blend_plain */
+   void *blend_plain;                 /* no blending, RGBA written (OP2MTL_SOLIDRT) */
+   unsigned big_draws;                /* draws logged into targets >= 1000 wide (draw_log) */
+   unsigned big_passes;               /* passes logged by pass_begin (attachment sizes) */
    void *default_sampler;
    struct pipe_resource *zero_vb;     /* 16 zero bytes: attributes the vertex descriptor leaves out read 0 */
    struct pipe_resource *zero_ubo;    /* 4 KB of zeros: a constant buffer the shader reads and CA did not bind */
@@ -532,6 +542,154 @@ lower_fb_fetch(nir_shader *s, unsigned slot)
    return progress;
 }
 
+/*
+ * OP2MTL_SOLID (metal=163, 2026-12-07): every colour-0 output becomes opaque magenta. A bisection switch for
+ * backboardd's empty 1080x1920 passes: magenta in the readbacks = the geometry rasterizes and the shader's colour
+ * comes out zero; still zero = vertices, viewport, scissor or the write path. After the cache (finalize stage), so
+ * cached translations need no new key.
+ */
+static bool
+solid_fragment(nir_shader *s)
+{
+   static const double magenta[4] = { 1.0, 0.0, 1.0, 1.0 };
+   bool progress = false;
+   nir_foreach_function_impl(impl, s) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_store_output)
+               continue;
+            unsigned loc = nir_intrinsic_io_semantics(in).location;
+            if (loc != FRAG_RESULT_DATA0 && loc != FRAG_RESULT_COLOR)
+               continue;
+            nir_def *old = in->src[0].ssa;
+            unsigned first = nir_intrinsic_component(in);
+            b.cursor = nir_before_instr(instr);
+            nir_def *c[4];
+            for (unsigned i = 0; i < old->num_components; i++)
+               c[i] = nir_imm_floatN_t(&b, magenta[MIN2(first + i, 3)], old->bit_size);
+            nir_src_rewrite(&in->src[0], nir_vec(&b, c, old->num_components));
+            progress = true;
+         }
+      }
+      nir_metadata_preserve(impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+/*
+ * OP2MTL_SOLIDPOS (metal=483, 2026-12-07): the vertex function's clip position becomes attribute 0 (CA's pixel
+ * position, float4 in buffer 1) mapped straight to NDC for a 1080x1920 target, skipping CA's matrix (vertex
+ * constant buffer 2, bound at offset 176 while freedreno asks for 64-byte aligned offsets). With OP2MTL_SOLID:
+ * magenta = the matrix read was what threw the triangles away. Returns whether it rewrote the position.
+ */
+static bool
+solid_position(nir_shader *s, unsigned dl, unsigned comps)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, s) {
+      nir_builder b = nir_builder_create(impl);
+      struct nir_io_semantics sem = { 0 };
+      bool have_sem = false;
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic == nir_intrinsic_load_input && nir_intrinsic_base(in) == (int)dl && !have_sem) {
+               sem = nir_intrinsic_io_semantics(in);
+               have_sem = true;
+            }
+         }
+      if (!have_sem)
+         return false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_store_output ||
+                nir_intrinsic_io_semantics(in).location != VARYING_SLOT_POS)
+               continue;
+            nir_def *old = in->src[0].ssa;
+            if (old->bit_size != 32 || old->num_components != 4 || nir_intrinsic_component(in) != 0)
+               continue;
+            b.cursor = nir_before_instr(instr);
+            nir_def *x, *y;
+            if (getenv("OP2MTL_SOLIDVID")) {
+               /* metal=803: corners from the vertex number alone (bit 0 = right, bit 1 = bottom): a quad's
+                * 4 indices cover the whole target whatever the vertex buffer holds; only the index fetch counts */
+               nir_def *vid = nir_load_vertex_id(&b);
+               x = nir_fadd_imm(&b, nir_fmul_imm(&b, nir_u2f32(&b, nir_iand_imm(&b, vid, 1)), 2.0), -1.0);
+               y = nir_fadd_imm(&b, nir_fmul_imm(&b, nir_u2f32(&b, nir_ushr_imm(&b, nir_iand_imm(&b, vid, 2), 1)),
+                                                 -2.0), 1.0);
+            } else {
+               nir_def *a = nir_load_input(&b, MIN2(MAX2(comps, 2), 4), 32, nir_imm_int(&b, 0), .base = (int)dl,
+                                           .component = 0, .dest_type = nir_type_float32, .io_semantics = sem);
+               x = nir_fadd_imm(&b, nir_fmul_imm(&b, nir_channel(&b, a, 0), 2.0 / 1080.0), -1.0);
+               y = nir_fadd_imm(&b, nir_fmul_imm(&b, nir_channel(&b, a, 1), -2.0 / 1920.0), 1.0);
+            }
+            nir_src_rewrite(&in->src[0], nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)));
+            progress = true;
+         }
+      }
+      nir_metadata_preserve(impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+/*
+ * Scratch memory back into registers (2026-12-07). The AIR front end keeps allocas and private globals in scratch
+ * (load/store_scratch); CA iOS 15's fixed_frag_lph_cph keeps its FragmentShaderConfig there (115 bytes, 34 loads,
+ * 97 stores under backboardd's constants) and fixed_vert_lph_spc 86 bytes. ir3 turns scratch into private memory,
+ * and fd4_draw.c (our G4d patch) refuses every draw whose shader has any: it said so once, on stderr, so every
+ * backboardd draw vanished without a trace (clears landed, magenta did not). nir_lower_scratch_to_var turns
+ * scratch into a word array; indirect indices become bcsel ladders; vars_to_ssa and folding leave registers.
+ * Host check (scratchpad scratchtest): both shaders end with scratch_size 0 and no scratch intrinsics.
+ */
+static unsigned
+lower_scratch(nir_shader *s)
+{
+   unsigned before = s->scratch_size;
+   if (!before)
+      return 0;
+   NIR_PASS(_, s, nir_lower_scratch_to_var);
+   NIR_PASS(_, s, nir_lower_indirect_derefs, nir_var_function_temp, UINT32_MAX);
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, s, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, s, nir_opt_constant_folding);
+      NIR_PASS(progress, s, nir_opt_algebraic);
+      NIR_PASS(progress, s, nir_copy_prop);
+      NIR_PASS(progress, s, nir_opt_dead_cf);
+      NIR_PASS(progress, s, nir_opt_if, 0);
+      NIR_PASS(progress, s, nir_opt_cse);
+      NIR_PASS(progress, s, nir_opt_dce);
+   } while (progress);
+   NIR_PASS(_, s, nir_remove_dead_variables, nir_var_function_temp, NULL);
+   return before;
+}
+
+/* whether a shader still touches scratch (fd4 would skip every draw with it) */
+static bool
+uses_scratch(nir_shader *s)
+{
+   if (s->scratch_size)
+      return true;
+   nir_foreach_function_impl(impl, s)
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block)
+            if (instr->type == nir_instr_type_intrinsic &&
+                (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_scratch ||
+                 nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_scratch))
+               return true;
+   return false;
+}
+
 /* ir3's compile errors (tools/mesa-op2/ir3-context-error-returns.patch), in this library's log */
 extern void (*ir3_op2_error_hook)(const char *msg);
 static void
@@ -578,10 +736,17 @@ op2mtl_device_open(void)
 
    dev->dsa = dev->pipe->create_depth_stencil_alpha_state(dev->pipe,
       &(struct pipe_depth_stencil_alpha_state){ 0 });
-   for (unsigned s = 0; s < 2; s++)
+   dev->solid = getenv("OP2MTL_SOLID") != NULL;
+   dev->solid_rt = getenv("OP2MTL_SOLIDRT") != NULL;
+   {
+      struct pipe_blend_state plain = { 0 };
+      plain.rt[0].colormask = PIPE_MASK_RGBA;
+      dev->blend_plain = dev->pipe->create_blend_state(dev->pipe, &plain);
+   }
+   for (unsigned s = 0; s < 3; s++)
       dev->rast[s] = dev->pipe->create_rasterizer_state(dev->pipe, &(struct pipe_rasterizer_state){
          .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
-         .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = 1, .scissor = s,
+         .depth_clip_near = s < 2, .depth_clip_far = s < 2, .clip_halfz = 1, .scissor = s == 1,
          /* Metal's provoking vertex is a triangle's FIRST (Chlorophyll 130eca2: flat colours swapped between a
           * quad's two triangles), and its lines and points are one pixel: Gallium's 0 drew none, and CA draws
           * its mask coverage as lines (Chlorophyll 175571a: every mask empty) */
@@ -982,6 +1147,46 @@ tcache_report(struct tcache *c)
           n, c->hit_mem, c->hit_disk, c->miss, c->ms_translate, c->ms_load, c->bad, c->stored);
 }
 
+/*
+ * A function constant's index from its name (2026-12-05): iOS 15's QuartzCore sets its constants by name, and
+ * without them every specialized CA shader ran with its switches at zero and drew nothing (clears worked, every
+ * draw left the target empty). air.function_constants: !{ptr @g, !"type", !"name", i32 index, i1 required}.
+ */
+static int
+fc_index_by_name(void *mem, const void *bitcode, size_t size, const char *name)
+{
+   const char *err = NULL;
+   void *ctx = ralloc_context(mem);
+   struct air_module *m = air_module_read(ctx, bitcode, size, &err);
+   int found = -1;
+   for (unsigned i = 0; m && i < m->num_named_md && found < 0; i++) {
+      const struct air_named_md *n = &m->named_md[i];
+      if (!n->name || strcmp(n->name, "air.function_constants"))
+         continue;
+      for (unsigned j = 0; j < n->num_ops && found < 0; j++) {
+         const struct air_md *node = n->ops[j];
+         if (!node || node->kind != AIR_MD_NODE)
+            continue;
+         bool match = false;
+         for (unsigned k = 0; k < node->num_ops; k++) {
+            const struct air_md *op = node->ops[k];
+            if (!op)
+               continue;
+            const char *str = air_md_string(op);
+            if (str && !strcmp(str, name))
+               match = true;
+            uint64_t v;
+            if (match && op->kind == AIR_MD_VALUE && air_const_uint(op->value, &v)) {
+               found = (int)v;
+               break;
+            }
+         }
+      }
+   }
+   ralloc_free(ctx);
+   return found;
+}
+
 static nir_shader *
 translate(op2mtl_device *dev, void *mem, const struct op2mtl_function *f, gl_shader_stage want,
           struct air_shader_info *info)
@@ -994,12 +1199,21 @@ translate(op2mtl_device *dev, void *mem, const struct op2mtl_function *f, gl_sha
    struct air_constant_value *fc = NULL;
    unsigned num_fc = air_module_function_constants(mem, fn->bitcode, fn->bitcode_size, &fc);
    /* a value for a constant this function does not declare is fine: CA hands both stages one set */
-   for (unsigned i = 0; i < f->num_constants && i < OP2MTL_MAX_FC; i++)
+   for (unsigned i = 0; i < f->num_constants && i < OP2MTL_MAX_FC; i++) {
+      uint32_t want_index = f->constants[i].index;
+      if (want_index == OP2MTL_FC_BY_NAME) {
+         int ix = f->constants[i].name[0] ? fc_index_by_name(mem, fn->bitcode, fn->bitcode_size,
+                                                             f->constants[i].name) : -1;
+         if (ix < 0)
+            continue;   /* this function does not declare it: fine, CA hands both stages one set */
+         want_index = (uint32_t)ix;
+      }
       for (unsigned j = 0; j < num_fc; j++)
-         if (fc[j].index == f->constants[i].index) {
+         if (fc[j].index == want_index) {
             fc[j].bits = f->constants[i].bits;
             fc[j].supplied = true;
          }
+   }
    struct air_to_nir_options opts = { .constants = fc, .num_constants = num_fc };
    const char *err = NULL;
    unsigned s = want == MESA_SHADER_VERTEX ? 0 : 1;
@@ -1159,6 +1373,16 @@ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
    nir_shader *fs = vs ? translate(dev, p->mem, &d->fragment, MESA_SHADER_FRAGMENT, &finfo) : NULL;
    if (!vs || !fs)
       goto bad;
+   {
+      unsigned sv = lower_scratch(vs), sf = lower_scratch(fs);
+      bool left_v = uses_scratch(vs), left_f = uses_scratch(fs);
+      static unsigned said_scratch;
+      if ((sv || sf || left_v || left_f) && said_scratch < 12) {
+         said_scratch++;
+         say("pipeline: %.30s + %.30s: scratch %u/%u bytes -> registers%s", d->vertex.name, d->fragment.name, sv, sf,
+             left_v || left_f ? ", SOME LEFT: fd4 skips its draws" : "");
+      }
+   }
    link_varyings(fs, &vinfo, &finfo, d->vertex.name, d->fragment.name);
    if (lower_point_coord(fs))
       say("pipeline: %s reads [[point_coord]]: a PNTC input", d->fragment.name);
@@ -1172,6 +1396,53 @@ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
       p->fb_count = fb_slot + 1;
    }
    p->fb_known = true;
+   if (getenv("OP2MTL_SOLIDPOS") || getenv("OP2MTL_SOLIDVID")) {
+      /* the position attribute (named `position`, else index 0): what the phone's front end reports, then the
+       * rewrite; fixed_vert_lph_spc matched nothing in round metal483-solidpos */
+      static const char *said_fn[8];
+      bool say_this = false;
+      for (unsigned k = 0; k < 8 && !say_this; k++) {
+         if (said_fn[k] && !strcmp(said_fn[k], d->vertex.name))
+            break;
+         if (!said_fn[k]) {
+            said_fn[k] = d->vertex.name;   /* the descriptor's name lives as long as the library */
+            say_this = true;
+         }
+      }
+      if (say_this) {
+         char list[96] = "";
+         size_t k = 0;
+         for (unsigned i = 0; i < vinfo.num_vertex_attributes && k + 1 < sizeof list; i++) {
+            const struct air_vertex_attribute *a = &vinfo.vertex_attributes[i];
+            k += (size_t)snprintf(list + k, sizeof list - k, " %u:%d:%u%s", a->index, (int)a->driver_location,
+                                  a->components, a->name && !strcmp(a->name, "position") ? "P" : "");
+         }
+         say("SOLIDPOS %.40s attrs%s", d->vertex.name, list);
+      }
+      const struct air_vertex_attribute *pos = NULL;
+      for (unsigned i = 0; i < vinfo.num_vertex_attributes; i++) {
+         const struct air_vertex_attribute *a = &vinfo.vertex_attributes[i];
+         if (a->driver_location == ~0u || a->components < 2)
+            continue;
+         if (a->name && !strcmp(a->name, "position")) {
+            pos = a;
+            break;
+         }
+         if (a->index == 0 && !pos)
+            pos = a;
+      }
+      bool done = pos && solid_position(vs, pos->driver_location, pos->components);
+      if (say_this)
+         say("SOLIDPOS %.40s: %s", d->vertex.name, !pos ? "no position attribute" : done ? "rewritten" :
+             "NOT rewritten (no load or no 4x32 position store)");
+   }
+   if (getenv("OP2MTL_SOLID") && solid_fragment(fs)) {
+      static bool said_solid;
+      if (!said_solid) {
+         said_solid = true;
+         say("pipeline: OP2MTL_SOLID: colour 0 forced to magenta (%s first)", d->fragment.name);
+      }
+   }
    if (!getenv("OP2MTL_F16VARY")) {
       bool wv = widen_16bit_varyings(vs), wf = widen_16bit_varyings(fs);
       static bool said;
@@ -1188,6 +1459,10 @@ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
    memset(ve, 0, sizeof ve);
    for (unsigned i = 0; i < vinfo.num_vertex_attributes; i++) {
       const struct air_vertex_attribute *a = &vinfo.vertex_attributes[i];
+      /* an attribute the shader declares but never reads has no input (driver_location ~0u, nir_air.h):
+       * iOS 15's QuartzCore shaders have them (downsample_blur_vert_lph, std_vert0_lph); it needs no element */
+      if (a->driver_location == ~0u)
+         continue;
       if (a->driver_location >= PIPE_MAX_ATTRIBS || a->index >= OP2MTL_MAX_ATTRIBS) {
          fail("pipeline: %s: attribute %u out of range", d->vertex.name, a->index);
          goto bad;
@@ -1437,6 +1712,23 @@ op2mtl_texture_read(op2mtl_texture *t, uint32_t level, uint32_t x, uint32_t y, u
    return src ? true : (fail("texture: could not be read back"), false);
 }
 
+OP2MTL_API bool
+op2mtl_texture_copy(op2mtl_texture *src, uint32_t src_level, uint32_t src_x, uint32_t src_y, uint32_t w, uint32_t h,
+                    op2mtl_texture *dst, uint32_t dst_level, uint32_t dst_x, uint32_t dst_y)
+{
+   if (!src || !dst || !w || !h)
+      return fail("texture copy: missing texture or empty region"), false;
+   if (util_format_get_blocksize(src->res->format) != util_format_get_blocksize(dst->res->format))
+      return fail("texture copy: block sizes differ (%s -> %s)", util_format_name(src->res->format),
+                  util_format_name(dst->res->format)), false;
+   op2mtl_device *dev = src->dev;
+   pthread_mutex_lock(&dev->lock);
+   struct pipe_box box = { .x = (int)src_x, .y = (int)src_y, .width = (int)w, .height = (int)h, .depth = 1 };
+   dev->pipe->resource_copy_region(dev->pipe, dst->res, dst_level, dst_x, dst_y, 0, src->res, src_level, &box);
+   pthread_mutex_unlock(&dev->lock);
+   return true;
+}
+
 OP2MTL_API void
 op2mtl_texture_free(op2mtl_texture *t)
 {
@@ -1514,7 +1806,7 @@ op2mtl_pass_begin(op2mtl_device *dev, const struct op2mtl_pass_attachment color[
    pthread_mutex_lock(&dev->lock);
    struct pipe_framebuffer_state fb = { 0 };
    unsigned w = ~0u, h = ~0u;
-   for (unsigned i = 0; i < OP2MTL_MAX_COLOR; i++) {
+   for (unsigned i = 0; i < (dev->solid_rt ? 1u : OP2MTL_MAX_COLOR); i++) {
       op2mtl_texture *t = color[i].texture;
       if (!t)
          continue;
@@ -1535,6 +1827,22 @@ op2mtl_pass_begin(op2mtl_device *dev, const struct op2mtl_pass_attachment color[
    }
    fb.width = (uint16_t)w;
    fb.height = (uint16_t)h;
+   /* 2026-12-07: draws into backboardd's 1080x1920 targets never saw a framebuffer >= 1000 wide: which attachment
+    * makes the pass smaller than colour 0? The first 30 passes whose attachments differ or whose colour 0 is large. */
+   {
+      bool differ = false, big = color[0].texture && color[0].texture->w >= 1000;
+      for (unsigned i = 0; i < OP2MTL_MAX_COLOR; i++)
+         if (color[i].texture && (color[i].texture->w != w || color[i].texture->h != h))
+            differ = true;
+      if ((differ || big) && dev->big_passes < 30) {
+         char a[4][24] = { "-", "-", "-", "-" };
+         for (unsigned i = 0; i < OP2MTL_MAX_COLOR; i++)
+            if (color[i].texture)
+               snprintf(a[i], sizeof a[i], "%ux%u%s", color[i].texture->w, color[i].texture->h,
+                        color[i].load_action == 2 ? "c" : "");
+         say("pass %u: fb %ux%u att %s %s %s %s", ++dev->big_passes, w, h, a[0], a[1], a[2], a[3]);
+      }
+   }
    dev->fb = fb;
    dev->pipe->set_framebuffer_state(dev->pipe, &fb);
    for (unsigned i = 0; i < OP2MTL_MAX_COLOR; i++) {
@@ -1542,6 +1850,8 @@ op2mtl_pass_begin(op2mtl_device *dev, const struct op2mtl_pass_attachment color[
          continue;
       union pipe_color_union c = { .f = { (float)color[i].clear[0], (float)color[i].clear[1],
                                           (float)color[i].clear[2], (float)color[i].clear[3] } };
+      if (dev->solid && i == 0)   /* metal=163+: colour 0 cleared to opaque green, a marker the draws' magenta can cover */
+         c = (union pipe_color_union){ .f = { 0.0f, 1.0f, 0.0f, 1.0f } };
       dev->pipe->clear_render_target(dev->pipe, color[i].texture->surf, &c, 0, 0, w, h, false);
    }
    set_full_viewport(dev);
@@ -1790,12 +2100,23 @@ bind_for_draw(op2mtl_device *dev)
 
    pipe->bind_vs_state(pipe, p->vs);
    pipe->bind_fs_state(pipe, p->fs);
-   pipe->bind_blend_state(pipe, p->blend);
+   pipe->bind_blend_state(pipe, dev->solid_rt && dev->blend_plain ? dev->blend_plain : p->blend);
    pipe->bind_depth_stencil_alpha_state(pipe, dev->dsa);
-   pipe->bind_rasterizer_state(pipe, dev->rast[dev->scissor_on]);
-   pipe->set_viewport_states(pipe, 0, 1, &dev->vp);
-   if (dev->scissor_on)
-      pipe->set_scissor_states(pipe, 0, 1, &dev->scissor);
+   if (dev->solid) {
+      /* the bisection (metal=163): whatever CA set, the whole target, no scissor, no near/far clip */
+      double w = dev->fb.width, h = dev->fb.height;
+      struct pipe_viewport_state full = {
+         .scale = { (float)(w / 2), (float)(-h / 2), 1.0f },
+         .translate = { (float)(w / 2), (float)(h / 2), 0.0f },
+      };
+      pipe->bind_rasterizer_state(pipe, dev->rast[2]);
+      pipe->set_viewport_states(pipe, 0, 1, &full);
+   } else {
+      pipe->bind_rasterizer_state(pipe, dev->rast[dev->scissor_on]);
+      pipe->set_viewport_states(pipe, 0, 1, &dev->vp);
+      if (dev->scissor_on)
+         pipe->set_scissor_states(pipe, 0, 1, &dev->scissor);
+   }
    pipe->bind_vertex_elements_state(pipe, p->velems);
 
    struct pipe_vertex_buffer vb[OP2MTL_MAX_BUFFERS];
@@ -1891,6 +2212,27 @@ bind_for_draw(op2mtl_device *dev)
    return true;
 }
 
+/*
+ * The first 24 draws into a full-screen target (>= 1000 wide), with the state CA set for them (2026-12-07): backboardd's
+ * 1080x1920 passes stayed empty even with every fragment forced to magenta (metal=163), so the triangles are lost
+ * before the fragment stage. Viewport as Gallium scale/translate (Metal x, y, w, h = t - |s|, 2|s|).
+ */
+static void
+draw_log(op2mtl_device *dev, const char *kind, unsigned mode, unsigned start, unsigned count, unsigned instances,
+         unsigned isize)
+{
+   if (!dev->att0 || dev->att0->w < 1000 || dev->big_draws >= 24)
+      return;
+   dev->big_draws++;
+   const struct pipe_viewport_state *v = &dev->vp;
+   /* two lines: OP2Metal keeps 100 characters of each */
+   say("draw %u %s prim %u n %u i %u is %u fb %ux%u sc %s %u,%u-%u,%u%s", dev->big_draws, kind, mode, count,
+       instances, isize, dev->fb.width, dev->fb.height, dev->scissor_on ? "on" : "off", dev->scissor.minx,
+       dev->scissor.miny, dev->scissor.maxx, dev->scissor.maxy, dev->solid ? " SOLID" : "");
+   say("draw %u vp s %.1f,%.1f,%.2f t %.1f,%.1f,%.2f start %u", dev->big_draws, v->scale[0], v->scale[1],
+       v->scale[2], v->translate[0], v->translate[1], v->translate[2], start);
+}
+
 OP2MTL_API bool
 op2mtl_draw(op2mtl_device *dev, uint32_t prim, uint32_t start, uint32_t count, uint32_t instances)
 {
@@ -1900,6 +2242,7 @@ op2mtl_draw(op2mtl_device *dev, uint32_t prim, uint32_t start, uint32_t count, u
    pthread_mutex_lock(&dev->lock);
    bool ok = bind_for_draw(dev);
    if (ok) {
+      draw_log(dev, "draw", mode, start, count, instances, 0);
       struct pipe_draw_info info = { .mode = mode, .instance_count = MAX2(instances, 1) };
       struct pipe_draw_start_count_bias sc = { .start = start, .count = count };
       dev->pipe->draw_vbo(dev->pipe, &info, 0, NULL, &sc, 1);
@@ -1925,6 +2268,7 @@ op2mtl_draw_indexed(op2mtl_device *dev, uint32_t prim, uint32_t count, uint32_t 
                                      .instance_count = MAX2(instances, 1) };
       info.index.resource = ib->res;
       struct pipe_draw_start_count_bias sc = { .start = (unsigned)(offset / isize), .count = count };
+      draw_log(dev, "indexed", mode, sc.start, count, instances, isize);
       dev->pipe->draw_vbo(dev->pipe, &info, 0, NULL, &sc, 1);
    }
    pthread_mutex_unlock(&dev->lock);
