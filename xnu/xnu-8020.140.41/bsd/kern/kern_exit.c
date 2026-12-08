@@ -1222,6 +1222,10 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
 /*
  * NOTE: exit_with_reason drops a reference on the passed exit_reason
  */
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+extern void op2_keep(const char *fmt, ...) __printflike(1, 2);
+#endif
+
 int
 exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, boolean_t perf_notify,
     int jetsam_flags, struct os_reason *exit_reason)
@@ -1250,6 +1254,35 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, 
 
 	ut = get_bsdthread_info(self);
 	(void)retval;
+
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	/*
+	 * 2026-12-08: mediaserverd restarted ~17 times while SpringBoard decoded a HEIC, with no crash line. Log how it
+	 * (and SpringBoard / Setup) leaves: exit status or signal, jetsam flags, os_reason, and who ran the exit.
+	 * 40 lines; op2exitlog=0 off.
+	 */
+	{
+		static int on = -1;
+		static int n;
+		if (on < 0) {
+			on = 1;
+			PE_parse_boot_argn("op2exitlog", &on, sizeof(on));
+		}
+		if (on && n < 40 && (strcmp(p->p_comm, "mediaserverd") == 0 || strcmp(p->p_comm, "SpringBoard") == 0 ||
+		    strcmp(p->p_comm, "Setup") == 0)) {
+			n++;
+			proc_t cur = current_proc();
+			printf("OP2 EXIT: %s[%d] rv 0x%x (exit %d, sig %d) jetsam 0x%x reason ns %u code 0x%llx, run by %s[%d]\n",
+			    p->p_comm, proc_getpid(p), rv, WIFEXITED(rv) ? WEXITSTATUS(rv) : -1, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0,
+			    jetsam_flags, exit_reason ? exit_reason->osr_namespace : 0,
+			    exit_reason ? (unsigned long long)exit_reason->osr_code : 0ULL, cur ? cur->p_comm : "?",
+			    cur ? proc_getpid(cur) : -1);
+			op2_keep("OP2 EXIT: %s[%d] rv 0x%x jetsam 0x%x reason %u/0x%llx by %s", p->p_comm, proc_getpid(p), rv,
+			    jetsam_flags, exit_reason ? exit_reason->osr_namespace : 0,
+			    exit_reason ? (unsigned long long)exit_reason->osr_code : 0ULL, cur ? cur->p_comm : "?");
+		}
+	}
+#endif
 
 	/*
 	 * The parameter list of audit_syscall_exit() was augmented to

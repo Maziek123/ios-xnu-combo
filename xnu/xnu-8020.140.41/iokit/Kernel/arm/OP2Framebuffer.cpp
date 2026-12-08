@@ -284,6 +284,71 @@ static uint64_t op2_fb_last_pc = 0;
 static uint64_t op2_fb_kick_ticks = 300000ULL;
 static bool op2_fb_te_on = false;
 
+/*
+ * 2026-12-08, measurement for direct scanout (read-only): what marks the end of a command-mode transfer on this MDSS?
+ * For the first 8 kicks, sample every 0.5 ms for 40 ms: MDP INTR_STATUS (0xfd900114; INTR_EN at 0x110), DSI0
+ * INT_CTRL (+0x110), CTL0 FLUSH (+0x18, its bits clear when latched), ping-pong INT_COUNT_VAL (+0x14) and LINE_COUNT
+ * (+0x2c). Each register's changes (time in 0.5 ms steps, new value) go to the kept log (op2_keep): the first kicks
+ * happen at boot, before the console wraps. Boot-arg op2xfer=0: off.
+ */
+extern "C" void op2_keep(const char *fmt, ...) __printflike(1, 2);
+extern "C" bool op2_buttons_published(void);   /* OP2Buttons.cpp */
+static volatile uint32_t *op2_fb_mdptop, *op2_fb_dsi0, *op2_fb_pp0;
+static void
+op2_fb_xfer_probe(volatile uint32_t *ctl)
+{
+	static int on = -1;
+	static uint32_t n;
+	if (on < 0) {
+		on = 1;
+		PE_parse_boot_argn("op2xfer", &on, sizeof(on));
+	}
+	if (!on || n >= 8 || op2_fb_mdptop == NULL || op2_fb_dsi0 == NULL || op2_fb_pp0 == NULL) {
+		return;
+	}
+	n++;
+	volatile uint32_t *src[4] = { &op2_fb_mdptop[0x114 / 4], &op2_fb_dsi0[0x110 / 4], &ctl[0x18 / 4], &op2_fb_pp0[0x2c / 4] };
+	static const char nm[4] = { 'T', 'D', 'F', 'P' };
+	uint32_t last[4], at[4][4], val[4][4], cnt[4] = { 0, 0, 0, 0 };
+	for (int r = 0; r < 4; r++) {
+		last[r] = *src[r];
+	}
+	uint32_t l0 = op2_fb_pp0[0x14 / 4] & 0xffff, lmin = l0, lmax = l0;
+	for (uint32_t t = 1; t <= 80; t++) {
+		IODelay(500);
+		for (int r = 0; r < 4; r++) {
+			uint32_t v = *src[r];
+			if (v != last[r]) {
+				if (cnt[r] < 4) {
+					at[r][cnt[r]] = t;
+					val[r][cnt[r]] = v;
+				}
+				cnt[r]++;
+				last[r] = v;
+			}
+		}
+		uint32_t l = op2_fb_pp0[0x14 / 4] & 0xffff;
+		lmin = l < lmin ? l : lmin;
+		lmax = l > lmax ? l : lmax;
+	}
+	char buf[320];
+	int k = snprintf(buf, sizeof buf, "OP2 XFER kick %u: EN %x", n, op2_fb_mdptop[0x110 / 4]);
+	for (int r = 0; r < 4 && k < (int)sizeof buf - 40; r++) {
+		k += snprintf(buf + k, sizeof buf - k, "; %c %x", nm[r], *src[r]);
+		for (uint32_t i = 0; i < cnt[r] && i < 4 && k < (int)sizeof buf - 24; i++) {
+			k += snprintf(buf + k, sizeof buf - k, " @%u=%x", at[r][i], val[r][i]);
+		}
+		if (cnt[r] > 4 && k < (int)sizeof buf - 12) {
+			k += snprintf(buf + k, sizeof buf - k, " (+%u)", cnt[r] - 4);
+		}
+	}
+	if (k < (int)sizeof buf - 30) {
+		snprintf(buf + k, sizeof buf - k, "; line %u..%u from %u", lmin, lmax, l0);
+	}
+	op2_keep("%s", buf);
+	IOLog("%s\n", buf);
+}
+
 static void
 op2_fb_kick_panel(volatile uint32_t *ctl)
 {
@@ -314,6 +379,7 @@ op2_fb_kick_panel(volatile uint32_t *ctl)
 	__asm__ volatile("dsb sy" ::: "memory");
 	ctl[0x1c / 4] = 1;                       /* CTL0_START: kick DSI command-mode transfer */
 	__asm__ volatile("dsb sy" ::: "memory");
+	op2_fb_xfer_probe(ctl);
 }
 
 enum {
@@ -1173,6 +1239,9 @@ AppleCLCD::start(IOService *provider)
 	volatile uint32_t *lm0  = (volatile uint32_t *)ml_io_map(0xfd945000, 0x1000);
 	fMdpPP                  = (volatile uint32_t *)ml_io_map(0xfd971000, 0x1000);
 	fDsi0                   = (volatile uint32_t *)ml_io_map(0xfd998000, 0x1000);
+	op2_fb_mdptop           = (volatile uint32_t *)ml_io_map(0xfd900000, 0x1000);   /* 2026-12-08: XFER probe */
+	op2_fb_dsi0             = fDsi0;
+	op2_fb_pp0              = fMdpPP;
 
 	if (mmcc != NULL) {
 		IOLog("OP2 FB: MMCC MDSS AHB=0x%08x AXI=0x%08x MDP=0x%08x PCLK0=0x%08x BYTE0=0x%08x GDSC=0x%08x\n",
@@ -1565,7 +1634,20 @@ op2_fb_nosleep_run(__unused thread_call_param_t a, __unused thread_call_param_t 
 	 * Home again (2026-12-05). Power was tried: two Power presses brought up iOS's "slide to power off / Medical ID /
 	 * Emergency SOS" screen (taken as a held button) and then "Enter passcode" (snapshot 20261205-154400-power-wake-BAD).
 	 * A Home press greys Setup's Hello screen but is otherwise harmless.
+	 *
+	 * 2026-12-08: not before the Home service is published. Such a press was held and delivered at 150 s, onto
+	 * Setup's Hello (grey screen; Hello skipped straight to the language list). Boot-arg op2wakeearly=1: held as before.
 	 */
+	static int sEarly = -1;
+	if (sEarly < 0) {
+		sEarly = 0;
+		PE_parse_boot_argn("op2wakeearly", &sEarly, sizeof(sEarly));
+	}
+	if (!sEarly && !op2_buttons_published()) {
+		IOLog("OP2 FB: display sleep before the Home service is up: no wake press (op2wakeearly=1 holds one)\n");
+		op2_keep("OP2 FB: display sleep before the Home service is up: no wake press");
+		return;
+	}
 	op2_home_button_post(1);
 	IOSleep(80);
 	op2_home_button_post(0);
@@ -1814,6 +1896,80 @@ op2_fb_sample_nz_fast(OP2Surface *s, uint32_t cap)
 		}
 	}
 	return nz;
+}
+
+/*
+ * 2026-12-08 (greyprobe): what color is the grey Hello? The 3 most common colors on a 16x16 grid of the shown frame
+ * plus its centre pixel (BGRA as 0xAARRGGBB). First 10 drawn frames, every 600th, 3 after each "display on" from iOS.
+ * Console + kept log (40 lines). op2colorprobe=0 off.
+ */
+static volatile uint32_t op2_fb_color_burst = 0;
+
+static void
+op2_fb_color_probe(OP2Surface *s, uint64_t pc, uint32_t nz)
+{
+	static int sOn = -1;
+	static uint32_t sDrawn = 0, sKept = 0;
+	if (sOn < 0) {
+		sOn = 1;
+		PE_parse_boot_argn("op2colorprobe", &sOn, sizeof(sOn));
+	}
+	if (!sOn || s == NULL || nz == 0) {
+		return;
+	}
+	sDrawn++;
+	bool burst = op2_fb_color_burst > 0;
+	if (!(sDrawn <= 10 || (sDrawn % 600) == 0 || burst)) {
+		return;
+	}
+	if (burst) {
+		op2_fb_color_burst--;
+	}
+	uintptr_t ps = s->kernelAddress();
+	if (ps == 0 || s->bytesPerElement != 4 || s->memory == NULL || s->width < 16 || s->height < 16 ||
+	    (uint64_t)s->offset + (uint64_t)s->height * s->bytesPerRow > s->memory->getLength()) {
+		return;
+	}
+	uint32_t col[8] = { 0 }, cnt[8] = { 0 }, ncol = 0, other = 0;
+	for (uint32_t gy = 0; gy < 16; gy++) {
+		const uint32_t *row = (const uint32_t *)(ps + s->offset + (uint64_t)(gy * s->height / 16 + s->height / 32) * s->bytesPerRow);
+		for (uint32_t gx = 0; gx < 16; gx++) {
+			const uint32_t *px = &row[gx * s->width / 16 + s->width / 32];
+			__asm__ volatile("dc civac, %0\n dsb sy" : : "r"(px) : "memory");
+			uint32_t v = *px;
+			uint32_t i;
+			for (i = 0; i < ncol && col[i] != v; i++) {
+			}
+			if (i < ncol) {
+				cnt[i]++;
+			} else if (ncol < 8) {
+				col[ncol] = v;
+				cnt[ncol++] = 1;
+			} else {
+				other++;
+			}
+		}
+	}
+	for (uint32_t a = 0; a < ncol; a++) {        /* top 3 first */
+		for (uint32_t b = a + 1; b < ncol; b++) {
+			if (cnt[b] > cnt[a]) {
+				uint32_t t = cnt[a]; cnt[a] = cnt[b]; cnt[b] = t;
+				t = col[a]; col[a] = col[b]; col[b] = t;
+			}
+		}
+	}
+	const uint32_t *cp = (const uint32_t *)(ps + s->offset + (uint64_t)(s->height / 2) * s->bytesPerRow) + s->width / 2;
+	__asm__ volatile("dc civac, %0\n dsb sy" : : "r"(cp) : "memory");
+	uint64_t t_ms = mach_absolute_time() / 19200ULL;
+	char line[200];
+	snprintf(line, sizeof(line), "OP2 FB COLOR: %llu.%03llu s frame %u (present %llu%s) %ux%u: %08x x%u %08x x%u %08x x%u, %u more colors, centre %08x",
+	    t_ms / 1000, t_ms % 1000, sDrawn, pc, burst ? ", after display on" : "", s->width, s->height,
+	    col[0], cnt[0], ncol > 1 ? col[1] : 0, ncol > 1 ? cnt[1] : 0, ncol > 2 ? col[2] : 0, ncol > 2 ? cnt[2] : 0,
+	    (ncol > 3 ? ncol - 3 : 0) + other, *cp);
+	IOLog("%s\n", line);
+	if (++sKept <= 40) {
+		op2_keep("%s", line);
+	}
 }
 
 static uint32_t
@@ -2223,6 +2379,7 @@ AppleCLCD::present(const uint8_t *rec)
 
 	uint32_t shown_nz = op2_fb_sample_nz_fast(s, 64);
 	op2_fb_last_nz = shown_nz;
+	op2_fb_color_probe(s, pc, shown_nz);
 
 	if (pc <= 10 || (pc % 30) == 0) {
 		setProperty("OP2PresentCount", pc, 64);
@@ -2929,6 +3086,9 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
 				fFB->fDirty = true;     /* on: redraw the latest frame */
 			}
 			IOLockUnlock(fFB->fLock);
+			if (!off) {
+				op2_fb_color_burst = 3;   /* greyprobe: the next 3 drawn frames */
+			}
 			IOLog("OP2 FB: display %s\n", off ? "off" : "on");
 		}
 		break;
@@ -3146,6 +3306,9 @@ op2_tsens_read(int n)
 	return -1000;
 }
 
+extern "C" bool op2_usb_probe(void);   /* bsd/dev/op2_usb.c */
+extern "C" void op2_usb_start(void);
+
 static void __attribute__((noreturn))
 op2_thermal_thread(__unused void *param, __unused wait_result_t wr)
 {
@@ -3154,6 +3317,10 @@ op2_thermal_thread(__unused void *param, __unused wait_result_t wr)
 	PE_parse_boot_argn("op2_tcrit", &crit, sizeof(crit));
 	if (hot > 70) {
 		hot = 70;   /* never above the user's 70 C */
+	}
+	/* bsd/dev/op2_usb.c: the CDC-ACM console (LK left the core powered and clocked), as on iOS 12; op2usb=0 off */
+	if (op2_usb_probe()) {
+		op2_usb_start();
 	}
 	int crit_count = 0, peak = -1000;
 	for (uint32_t tick = 0;; tick++) {

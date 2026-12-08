@@ -357,6 +357,7 @@ struct op2mtl_device {
    op2mtl_texture *att0;              /* this pass's colour attachment 0 (the fetch reads it in place) */
    op2mtl_texture *att[OP2MTL_MAX_COLOR]; /* every colour attachment of this pass (fetches of 1.. read them in place) */
    uint64_t fb_draws, fb_pixels;
+   unsigned probes;                   /* draw_probe: full-screen draws probed so far */
    uint32_t fb_said;
    struct tcache tcache;              /* translated functions (translate()): memory, then disk */
 
@@ -968,7 +969,7 @@ tcache_init(struct tcache *c)
    _mesa_sha1_init(&h);
    unsigned v[2] = { OP2MTL_VERSION, TCACHE_FORMAT };
    _mesa_sha1_update(&h, v, sizeof v);
-   /* the image's LC_UUID, which ld64 derives from the contents: tools/op2hfs.py writes a new dylib IN PLACE, so its
+   /* the image's LC_UUID, which ld64 derives from the contents: tools/op2hfsw.py write puts a new dylib IN PLACE, so its
     * size, mtime and inode can all stay what they were while the code changes */
    Dl_info dl;
    const struct uuid_command *uc = NULL;
@@ -2469,6 +2470,58 @@ draw_log(op2mtl_device *dev, const char *kind, unsigned mode, unsigned start, un
        v->scale[2], v->translate[0], v->translate[1], v->translate[2], start);
 }
 
+/*
+ * 2026-12-08 (greyprobe): Setup's Hello frame comes out flat grey (0x929292) though the gradient tables CA uploads are
+ * right. After each of the first 80 draws into a full-screen target from the first framebuffer-fetch draw on (Hello's
+ * passes): the target's pixel at the centre and at 1/4 height, the fragment textures, fetch, and the first 8 words of
+ * the lowest fragment constant buffer. Reading the target flushes the batch (sysmem: nothing to restore).
+ * OP2MTL_NOPROBE: off.
+ */
+static void
+draw_probe(op2mtl_device *dev)
+{
+   static int off = -1;
+   if (off < 0)
+      off = getenv("OP2MTL_NOPROBE") != NULL;
+   op2mtl_pipeline *p = dev->pipeline;
+   if (off || !p || !dev->att0 || !dev->att0->res || dev->att0->w < 1000 || dev->fb_draws == 0 || dev->probes >= 80)
+      return;
+   dev->probes++;
+   struct pipe_context *pipe = dev->pipe;
+   uint32_t px[2] = { 0, 0 };
+   for (unsigned k = 0; k < 2; k++) {
+      struct pipe_transfer *xfer = NULL;
+      struct pipe_box box = { .x = (int)dev->att0->w / 2, .y = k ? (int)dev->att0->h / 4 : (int)dev->att0->h / 2,
+                              .width = 1, .height = 1, .depth = 1 };
+      const uint32_t *v = pipe->texture_map(pipe, dev->att0->res, 0, PIPE_MAP_READ, &box, &xfer);
+      if (v) {
+         px[k] = *v;
+         pipe->texture_unmap(pipe, xfer);
+      }
+   }
+   uint32_t w[8] = { 0 };
+   int ui = p->ubo[1] ? (int)(ffs((int)p->ubo[1]) - 1) : -1;
+   if (ui >= 0) {
+      struct binding *b = &dev->bind[1][ui];
+      size_t size;
+      struct pipe_resource *res = binding_res(b, &size);
+      if (res && size >= 32) {
+         struct pipe_transfer *xfer = NULL;
+         unsigned off0 = (unsigned)(b->bytes ? 0 : b->offset);
+         const uint32_t *v = pipe_buffer_map_range(pipe, res, off0, 32, PIPE_MAP_READ, &xfer);
+         if (v) {
+            memcpy(w, v, 32);
+            pipe_buffer_unmap(pipe, xfer);
+         }
+      }
+   }
+   /* two lines: OP2Metal keeps 100 characters of each */
+   say("probe %u: c %08x q %08x tex %x fetch %d ubo %x", dev->probes, px[0], px[1], p->textures[1], p->fb_read,
+       p->ubo[1]);
+   say("probe %u: u%d %08x %08x %08x %08x %08x %08x %08x %08x", dev->probes, ui, w[0], w[1], w[2], w[3], w[4], w[5],
+       w[6], w[7]);
+}
+
 OP2MTL_API bool
 op2mtl_draw(op2mtl_device *dev, uint32_t prim, uint32_t start, uint32_t count, uint32_t instances)
 {
@@ -2482,6 +2535,7 @@ op2mtl_draw(op2mtl_device *dev, uint32_t prim, uint32_t start, uint32_t count, u
       struct pipe_draw_info info = { .mode = mode, .instance_count = MAX2(instances, 1) };
       struct pipe_draw_start_count_bias sc = { .start = start, .count = count };
       dev->pipe->draw_vbo(dev->pipe, &info, 0, NULL, &sc, 1);
+      draw_probe(dev);
    }
    pthread_mutex_unlock(&dev->lock);
    return ok;
@@ -2506,6 +2560,7 @@ op2mtl_draw_indexed(op2mtl_device *dev, uint32_t prim, uint32_t count, uint32_t 
       struct pipe_draw_start_count_bias sc = { .start = (unsigned)(offset / isize), .count = count };
       draw_log(dev, "indexed", mode, sc.start, count, instances, isize);
       dev->pipe->draw_vbo(dev->pipe, &info, 0, NULL, &sc, 1);
+      draw_probe(dev);
    }
    pthread_mutex_unlock(&dev->lock);
    return ok;

@@ -1321,6 +1321,25 @@ textureReplace(id self, __unused SEL _cmd, MTLRegion r, NSUInteger level, const 
 			          (unsigned long)bpr, (unsigned long)t->width, (unsigned long)t->height, c0[0], c0[1], c0[2],
 			          c0[3], cm[0], cm[1], cm[2], cm[3]);
 		}
+		/* 2026-12-08 (greyprobe): Setup's Hello background is a gradient drawn through a 256x1 RGBA16Float lookup
+		 * texture and comes out flat grey (0x929292). Which colors does CA upload? 5 texels across the first uploads of
+		 * RGBA16Float textures, x1000. */
+		static unsigned sTraced8;
+		if (sTraced8 < 12 && t->pixelFormat == 115 && level == 0 && r.size.width >= 2) {
+			sTraced8++;
+			char tx[256];
+			size_t o = 0;
+			for (unsigned k = 0; k < 5; k++) {
+				NSUInteger x = k * (r.size.width - 1) / 4;
+				const __fp16 *h = (const __fp16 *)((const uint8_t *)bytes + x * 8);
+				o += (size_t)snprintf(tx + o, sizeof(tx) - o, " [%lu] %d,%d,%d,%d", (unsigned long)x,
+				                      (int)((float)h[0] * 1000), (int)((float)h[1] * 1000), (int)((float)h[2] * 1000),
+				                      (int)((float)h[3] * 1000));
+			}
+			op2_trace("R16F %lux%lu at %lu,%lu bpr %lu tex %lux%lu:%s", (unsigned long)r.size.width,
+			          (unsigned long)r.size.height, (unsigned long)r.origin.x, (unsigned long)r.origin.y,
+			          (unsigned long)bpr, (unsigned long)t->width, (unsigned long)t->height, tx);
+		}
 		if (!M.texture_replace(t->gpu, (uint32_t)level, (uint32_t)r.origin.x, (uint32_t)r.origin.y,
 		                       (uint32_t)r.size.width, (uint32_t)r.size.height, bytes, bpr))
 			op2_log(@"G replaceRegion: %s", M.last_error());

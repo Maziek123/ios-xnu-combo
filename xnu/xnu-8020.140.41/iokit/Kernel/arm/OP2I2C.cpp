@@ -632,10 +632,49 @@ OP2I2C::pollLoop(void)
 		IOLog("OP2I2C: capkeys on (mode %u, Home mask 0x%x)\n", capMode, capHomeMask);
 	}
 
+	/*
+	 * 2026-12-08 (greyprobe): Setup's idle timer. Setup dims the screen (a 35% black layer over Hello: the "grey
+	 * Hello") and then asks for display sleep about 60 s after backboardd starts, before anyone could touch it: our boot
+	 * shows Hello ~50 s after backboardd, a real phone within seconds. Auto-Lock does not apply in Setup (Never in
+	 * UserSettings.plist: still dimmed, logs/daily-20261208-131241.log). So until the first real touch or key press, a
+	 * 20 ms tap in the top-right corner (status bar: no control there in Setup) every 15 s from 40 s to 600 s of uptime
+	 * counts as user activity. op2nudge=0: off.
+	 */
+	uint32_t nudgeOn = 1;
+	PE_parse_boot_argn("op2nudge", &nudgeOn, sizeof(nudgeOn));
+	uint64_t nudgeLast = 0;
+	uint32_t nudgeCount = 0;
+	bool nudgeDown = false, nudgeStopped = false;
+	uint32_t nudgePostsAtStart = 0xffffffff;
+
 	IOLog("OP2I2C: touch poll thread started (20ms)\n");
 	for (;;) {
 		IOSleep(20);
 		polls++;
+		if (nudgeOn && !nudgeStopped) {
+			uint64_t nowS = mach_absolute_time() / 19200000ULL;
+			if (nudgePostsAtStart == 0xffffffff) {
+				nudgePostsAtStart = posts;
+			}
+			if (nudgeDown) {
+				op2_digitizer_post(0, 62259, 655, 0);   /* lift at the same point */
+				nudgeDown = false;
+			} else if (posts != nudgePostsAtStart || capPresses != 0 || nowS >= 600) {
+				nudgeStopped = true;
+				IOLog("OP2I2C: keep-awake taps stopped at %llu s after %u (%s)\n", nowS, nudgeCount,
+				    nowS >= 600 ? "600 s" : "the user touched or pressed a key");
+				op2_keep("OP2I2C: keep-awake taps stopped at %llu s after %u", nowS, nudgeCount);
+			} else if (nowS >= 40 && !prevDown && (nudgeLast == 0 || nowS - nudgeLast >= 15)) {
+				nudgeLast = nowS;
+				nudgeCount++;
+				op2_digitizer_post(1, 62259, 655, 30);  /* x 0.95, y 0.01 of the panel */
+				nudgeDown = true;
+				if (nudgeCount <= 3 || (nudgeCount % 10) == 0) {
+					IOLog("OP2I2C: keep-awake tap #%u at %llu s (Setup idle timer; stops at the first real input)\n",
+					    nudgeCount, nowS);
+				}
+			}
+		}
 		if (unlockState == 2) {
 			op2_home_button_post(0);
 			unlockState = 0;

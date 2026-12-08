@@ -21,6 +21,7 @@
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <stdarg.h>
+extern "C" void op2_keep(const char *fmt, ...) __printflike(1, 2);   /* bsd/dev/op2_keeplog.c */
 
 /*
  * iOS 15 (2026-12-05): every GPU log line also goes into this buffer and is printed again at 150 s
@@ -2000,7 +2001,8 @@ OP2GPU::newUserClient(task_t owningTask, void *securityID,
 	{
 		char name[64] = "";
 		proc_name(proc_selfpid(), name, sizeof(name));
-		if (strcmp(name, "mediaserverd") == 0) {
+		/* 2026-12-08: except libop2video's log connection (type 'OP2L', used only for method kOP2Log) */
+		if (strcmp(name, "mediaserverd") == 0 && type != 0x4f50324c) {
 			static int sLogged;
 			if (sLogged++ < 3)
 				op2_gpu_log("OP2 GPU: user client (type 0x%x) refused for mediaserverd\n", type);
@@ -2992,6 +2994,14 @@ OP2GPUUserClient::externalMethod(uint32_t selector,
 		if (len == 0) return kIOReturnBadArgument;
 		line[len] = 0;
 		op2_gpu_log("OP2 GPU user: %s\n", line);
+		/* 2026-12-08: libop2video's lines ("V <process>: ...") also go to the kept log: SpringBoard starts before the
+		 * part of the console that survives the reset. 80 lines. */
+		if (line[0] == 'V' && line[1] == ' ') {
+			static uint32_t sKeptV;
+			if (sKeptV++ < 80) {
+				op2_keep("OP2 GPU user: %s", line);
+			}
+		}
 		return kIOReturnSuccess;
 	}
 

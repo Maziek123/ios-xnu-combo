@@ -215,9 +215,101 @@ op2_carveout_free_slot(uint64_t phys)
 	}
 }
 
+/*
+ * 2026-12-08 wallpaper probe: is the default HEIC wallpaper decoded at all? SpringBoard decodes it in 512x512 '420f'
+ * tiles and assembles a 2592x2592 BGRA image, but the saved wallpaper came out all zero. On a write unlock and on
+ * free of a 420f/420v surface or a large BGRA one, sample a 16x16 grid: luma/chroma (or BGRA) min, max, non-zero
+ * count, centre value. 40 lines each; IOLog + kept log; op2surfprobe=0 off.
+ */
+extern "C" void op2_keep(const char *fmt, ...) __printflike(1, 2);
+static volatile SInt32 op2_surf_probe_lines[2];   /* unlock: 40, free: 40 */
+
+static void
+op2_surface_content_probe(OP2Surface *s, const char *where)
+{
+	static int enabled = -1;
+	if (enabled < 0) {
+		uint32_t v = 1;
+		PE_parse_boot_argn("op2surfprobe", &v, sizeof(v));
+		enabled = v != 0;
+	}
+	if (!enabled || s == NULL) {
+		return;
+	}
+	bool yuv = s->pixelFormat == 0x34323066 || s->pixelFormat == 0x34323076;   /* '420f' '420v' */
+	bool big = s->pixelFormat == 0x42475241 && s->width >= 1024 && s->height >= 256;
+	if (!yuv && !big) {
+		return;
+	}
+	if (OSIncrementAtomic(&op2_surf_probe_lines[where[0] == 'f']) >= 40) {
+		return;
+	}
+	char who[20];
+	proc_selfname(who, sizeof(who));
+	uint8_t *p = (uint8_t *)s->kernelBuffer;
+	if (p == NULL || s->width == 0 || s->height == 0) {
+		IOLog("OP2 SURF PROBE: %s %s id %u %ux%u: no kernel mapping\n", where, who, s->id, s->width, s->height);
+		op2_keep("OP2 SURF PROBE: %s %s id %u %ux%u: no kernel mapping", where, who, s->id, s->width, s->height);
+		return;
+	}
+	op2_civac((vm_offset_t)p, (vm_size_t)s->allocSize);
+	if (yuv) {
+		uint32_t o0 = s->planeCount >= 1 ? s->planes[0].offset : 0;
+		uint32_t b0 = s->planeCount >= 1 && s->planes[0].bytesPerRow ? s->planes[0].bytesPerRow : s->bytesPerRow;
+		uint32_t o1 = s->planeCount >= 2 ? s->planes[1].offset : 0;
+		uint32_t b1 = s->planeCount >= 2 ? s->planes[1].bytesPerRow : 0;
+		unsigned ymin = 255, ymax = 0, ynz = 0, cmin = 255, cmax = 0, cnz = 0;
+		for (uint32_t gy = 0; gy < 16; gy++) {
+			for (uint32_t gx = 0; gx < 16; gx++) {
+				uint32_t x = (gx * 2 + 1) * s->width / 32, y = (gy * 2 + 1) * s->height / 32;
+				uint64_t oy = (uint64_t)o0 + (uint64_t)y * b0 + x;
+				if (oy < s->allocSize) {
+					unsigned v = p[oy];
+					ymin = v < ymin ? v : ymin; ymax = v > ymax ? v : ymax; ynz += v != 0;
+				}
+				if (b1) {
+					uint64_t oc = (uint64_t)o1 + (uint64_t)(y / 2) * b1 + (x & ~1U);
+					if (oc + 1 < s->allocSize) {
+						unsigned v = p[oc], w = p[oc + 1];
+						unsigned m = v < w ? v : w, M = v > w ? v : w;
+						cmin = m < cmin ? m : cmin; cmax = M > cmax ? M : cmax; cnz += (v | w) != 0;
+					}
+				}
+			}
+		}
+		uint64_t oc = (uint64_t)o0 + (uint64_t)(s->height / 2) * b0 + s->width / 2;
+		IOLog("OP2 SURF PROBE: %s %s id %u %ux%u Y min %u max %u nz %u/256 centre %u, CbCr min %u max %u nz %u "
+		    "(planes %u off %u/%u bpr %u/%u)\n", where, who, s->id, s->width, s->height, ymin, ymax, ynz,
+		    oc < s->allocSize ? p[oc] : 0, cmin, cmax, cnz, s->planeCount, o0, o1, b0, b1);
+		op2_keep("OP2 SURF PROBE: %s %s id %u %ux%u Y %u-%u nz %u c %u CbCr %u-%u nz %u", where, who, s->id,
+		    s->width, s->height, ymin, ymax, ynz, oc < s->allocSize ? p[oc] : 0, cmin, cmax, cnz);
+	} else {
+		unsigned nz = 0, opaque = 0;
+		uint32_t lo = 0xffffffff, hi = 0;
+		for (uint32_t gy = 0; gy < 16; gy++) {
+			for (uint32_t gx = 0; gx < 16; gx++) {
+				uint32_t x = (gx * 2 + 1) * s->width / 32, y = (gy * 2 + 1) * s->height / 32;
+				uint64_t o = (uint64_t)s->offset + (uint64_t)y * s->bytesPerRow + (uint64_t)x * 4;
+				if (o + 4 <= s->allocSize) {
+					uint32_t v = *(uint32_t *)(p + o);
+					nz += v != 0; opaque += (v >> 24) == 0xff;
+					lo = v < lo ? v : lo; hi = v > hi ? v : hi;
+				}
+			}
+		}
+		uint64_t oc = (uint64_t)s->offset + (uint64_t)(s->height / 2) * s->bytesPerRow + (uint64_t)(s->width / 2) * 4;
+		uint32_t c = oc + 4 <= s->allocSize ? *(uint32_t *)(p + oc) : 0;
+		IOLog("OP2 SURF PROBE: %s %s id %u %ux%u BGRA nz %u/256 opaque %u lo %08x hi %08x centre %08x\n",
+		    where, who, s->id, s->width, s->height, nz, opaque, lo, hi, c);
+		op2_keep("OP2 SURF PROBE: %s %s id %u %ux%u BGRA nz %u opaque %u lo %08x hi %08x c %08x",
+		    where, who, s->id, s->width, s->height, nz, opaque, lo, hi, c);
+	}
+}
+
 void
 OP2Surface::free()
 {
+	op2_surface_content_probe(this, "free");
 	if (memory != NULL) {
 		IOPhysicalLength segLen = 0;
 		uint64_t phys = (uint64_t)memory->getPhysicalSegment(0, &segLen);
@@ -1321,6 +1413,9 @@ IOSurfaceRootUserClient::op2ExternalMethod(uint32_t selector, IOExternalMethodAr
 					sSumUs = sMaxUs = sBytes = 0;
 				}
 			}
+		}
+		if (!(options & kIOSurfaceLockReadOnly)) {
+			op2_surface_content_probe(s, "unlock");
 		}
 		__asm__ volatile("dmb sy" ::: "memory");
 		static uint32_t op2_surf_unlocks_logged = 0;

@@ -51,6 +51,7 @@ BOOT_MANIFEST_HASH = hashlib.sha384(b'oneplus2 boot manifest').digest()
 OP2_ECID = 0x4F50320000000001  # 'OP2\0' + 1
 
 N56AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ipsw-12/n56ap.adt')
+N66AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ipsw-15/n66ap.adt')
 
 
 def sanitize_n56ap_node(name, ph, path=N56AP_ADT):
@@ -265,6 +266,27 @@ def build(seed=None, qemu=False, nvram=False):
     ])
 
     real_product = sanitize_n56ap_node('product', ph)
+    if real_product is None:
+        # iOS 15 (2026-12-08): research/ipsw-12/n56ap.adt is not on this Mac, so the device tree had no product node at
+        # all. UIKit reads its graphics level from it (ui-background-quality, graphics-featureset-class, artwork-*):
+        # without them Setup's Hello and the materials took the low-quality fallback (flat grey, also on the CPU
+        # renderer). The node of the iPhone 6s Plus (iOS 15.6 IPSW, DeviceTree.n66ap.im4p, LZFSE) instead; flagged
+        # (syscfg) properties are dropped as for N56AP.
+        real_product = sanitize_n56ap_node('product', ph, path=N66AP_ADT)
+        if real_product is not None and os.environ.get('OP2_ADT_FULLPRODUCT') != '1':
+            # 2026-12-08: the whole node turns on features this port cannot back. graphics-featureset-class and
+            # `assistant` made SpringBoard preload the Siri orb (SiriUICore: Metal + Metal Performance Shaders) and abort
+            # in MPSLibrary (logs/daily-20261208-145626.log, -150740.log); gps-capable crashed locationd (SIGTRAP). Only
+            # the UI-quality and artwork settings (what UIKit reads to choose full backgrounds/materials over the flat
+            # fallback); no children (camera, facetime, maps, haptics, audio). OP2_ADT_FULLPRODUCT=1: the whole node.
+            # The GPU family (graphics-featureset-*) is kept: both MPS aborts had `assistant` (Siri) on as well.
+            keep = ('name', 'AAPL,phandle', 'product-name', 'product-description', 'artwork-device-idiom',
+                    'artwork-scale-factor', 'artwork-device-subtype', 'artwork-display-gamut',
+                    'artwork-dynamic-displaymode', 'ui-background-quality', 'ui-weather-quality',
+                    'device-perf-memory-class', 'large-format-phone', 'compatible-device-fallback',
+                    'compatible-app-variant', 'graphics-featureset-class', 'graphics-featureset-fallbacks')
+            real_product.props = [(k, f, v) for k, f, v in real_product.props if k in keep]
+            real_product.children = []
     product = [real_product] if real_product is not None else []
 
     options = [node('options', [ph()])]

@@ -197,6 +197,7 @@ static thread_call_t op2_buttons_late_call;
 static uint32_t op2_buttons_late_usage = 0x40;   /* the held press: Home (0x40) or Power (0x30) */
 extern "C" bool op2_fb_ios_asleep(void);        /* OP2Framebuffer.cpp: iOS has the display asleep */
 extern "C" bool op2_fb_ui_up(void);             /* OP2Framebuffer.cpp: OP2_UI_UP frames presented since boot */
+extern "C" void op2_keep(const char *fmt, ...) __printflike(1, 2);   /* bsd/dev/op2_keeplog.c */
 
 static void
 op2_buttons_late_press(__unused thread_call_param_t a, __unused thread_call_param_t b)
@@ -233,6 +234,14 @@ op2_buttons_late_press(__unused thread_call_param_t a, __unused thread_call_para
 }
 
 static void op2_button_post(uint32_t usage, uint32_t down);
+
+/* 2026-12-08: the Home service is published (OP2Framebuffer's display-sleep answer sends no press before that) */
+extern "C" bool op2_buttons_published(void);
+bool
+op2_buttons_published(void)
+{
+	return gOP2Buttons != NULL && gOP2Buttons->fPublished;
+}
 
 extern "C" void
 op2_home_button_post(uint32_t down)
@@ -278,6 +287,25 @@ op2_button_post(uint32_t usage, uint32_t down)
 		uint64_t now_s = mach_absolute_time() / 19200000ULL;
 		uint32_t delay_ms = 3000;
 		if (now_s < 150 && !op2_fb_ui_up()) {
+			/*
+			 * 2026-12-08 (greyprobe): no Home press at all before the UI draws, to see whether the grey Hello needs
+			 * one. The last boot skipped the display-sleep press, but the user's touch at 143 s (tap-to-wake) was
+			 * held and sent at 150 s, before Hello's first frame. op2wakeearly=1 holds it as before.
+			 */
+			static int sEarly = -1;
+			if (sEarly < 0) {
+				sEarly = 0;
+				PE_parse_boot_argn("op2wakeearly", &sEarly, sizeof(sEarly));
+			}
+			if (!sEarly) {
+				static uint32_t sDropped;
+				if (++sDropped <= 5) {
+					IOLog("OP2 Buttons: %s press at %llu s dropped: the UI is not drawing yet (op2wakeearly=1 holds it)\n",
+					    usage == 0x30 ? "Power" : "Home", now_s);
+					op2_keep("OP2 Buttons: press at %llu s dropped before the UI draws", now_s);
+				}
+				return;
+			}
 			static bool sQueued;
 			if (sQueued) {
 				return;   /* one queued press is enough */

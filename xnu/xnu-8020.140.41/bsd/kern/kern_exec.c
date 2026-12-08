@@ -1787,13 +1787,64 @@ struct execsw {
  * 10 times at most). A test switch: which daemon makes another fail, without changing the root filesystem.
  * First use: op2noexec=callservicesd (mediaserverd stops in AudioToolbox, "Couldn't get the VAD to set the audio
  * input property listener", once callservicesd runs).
+ * 2026-12-08: the item "@bg" stands for op2_noexec_bg below (the boot-args buffer holds 255 bytes, too few for the
+ * names): crash reporting, telemetry and background daemons, a test of whether they slow Setup into its watchdog.
+ * Split 2026-12-08 (second run): with all eight, Setup outlived its watchdog for the first time but hung after the
+ * Wi-Fi screen; healthappd, suggestd and softwareupdateservicesd run again, to tell them from activation.
+ * Log: each name's first refusal with the time since boot, then at most one count line per name per 60 s (the
+ * first version stopped after 40 lines, before the hang).
  */
+static const char *const op2_noexec_bg[] = {
+	"ReportCrash", "spindump", "tailspind", "coresymbolicationd", "analyticsd",
+};
+extern uint64_t mach_absolute_time(void);
+extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+
+static void
+op2_noexec_log(const char *path, const char *base)
+{
+	static struct { char name[40]; uint32_t count; uint64_t last_s; } slots[16];   /* races only blur the log */
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	uint64_t now_s = ns / 1000000000ULL;
+	for (int i = 0; i < 16; i++) {
+		if (slots[i].name[0] == '\0') {
+			strlcpy(slots[i].name, base, sizeof(slots[i].name));
+			slots[i].count = 1;
+			slots[i].last_s = now_s;
+			printf("OP2 NOEXEC: refused %s (op2noexec, first, %llu s)\n", path, now_s);
+			return;
+		}
+		if (strncmp(slots[i].name, base, sizeof(slots[i].name) - 1) == 0) {
+			slots[i].count++;
+			if (now_s - slots[i].last_s >= 60) {
+				slots[i].last_s = now_s;
+				printf("OP2 NOEXEC: %s refused %u times so far (%llu s)\n", base, slots[i].count, now_s);
+			}
+			return;
+		}
+	}
+}
+
+static bool
+op2_noexec_item(const char *item, size_t ilen, const char *base, size_t blen)
+{
+	if (ilen == 3 && strncmp(item, "@bg", 3) == 0) {
+		for (size_t i = 0; i < sizeof(op2_noexec_bg) / sizeof(op2_noexec_bg[0]); i++) {
+			if (strcmp(op2_noexec_bg[i], base) == 0) {
+				return true;
+			}
+		}
+		return false;
+	}
+	return ilen == blen && blen > 0 && strncmp(item, base, blen) == 0;
+}
+
 static bool
 op2_noexec_refused(const char *path)
 {
 	static char list[128];
 	static int state;        /* 0 = not read, 1 = list set, 2 = none */
-	static int logged;
 	if (state == 0) {
 		state = PE_parse_boot_argn("op2noexec", list, sizeof(list)) && list[0] != '\0' ? 1 : 2;
 	}
@@ -1813,11 +1864,8 @@ op2_noexec_refused(const char *path)
 		while (*end != '\0' && *end != ',') {
 			end++;
 		}
-		if ((size_t)(end - item) == blen && blen > 0 && strncmp(item, base, blen) == 0) {
-			if (logged < 10) {
-				logged++;
-				printf("OP2 NOEXEC: refused %s (op2noexec)\n", path);
-			}
+		if (op2_noexec_item(item, (size_t)(end - item), base, blen)) {
+			op2_noexec_log(path, base);
 			return true;
 		}
 		item = (*end == ',') ? end + 1 : end;
@@ -5241,6 +5289,67 @@ bad:
  *		to arrays of user space pointers.
  */
 __attribute__((noinline))
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+/*
+ * OP2 (2026-12-08): op2_dyld_insert. iOS 15 has no working HEVC decoder here (the A9 video block is missing), so HEIC
+ * images, the default wallpaper among them, fail to decode (SpringBoard stored a 1x1 black wallpaper: Setup's Hello
+ * blurred black into flat grey). /usr/local/lib/libop2video.dylib (userland/op2video: FFmpeg H.264 + HEVC behind
+ * VideoToolbox's decoder interface, registers 'avc1', 'hvc1', 'hev1' from its constructor) is added to the
+ * environment of the processes that decode images or video, as DYLD_INSERT_LIBRARIES (op2_amfi.c already allows dyld
+ * everything). Only when the file exists: dyld kills a process whose inserted library will not load. Nothing in the
+ * programs is patched. Boot-arg op2dyldins=0: off.
+ */
+#define OP2_DYLD_INSERT_LIB "/usr/local/lib/libop2video.dylib"
+extern void op2_keep(const char *fmt, ...) __printflike(1, 2);   /* bsd/dev/op2_keeplog.c */
+static const char *
+op2_dyld_insert_for(const char *path)
+{
+	static int on = -1;
+	static int logged;
+	/* 2026-12-08: not Setup (no use for the decoder; its 2.4 MB pushed Setup over its launch watchdog, 0x8badf00d) */
+	static const char *const names[] = { "SpringBoard", "WallpaperMigrator", "MobileSlideShow",
+		                             "mediaserverd", "Preferences", NULL };
+	if (on < 0) {
+		on = 1;
+		PE_parse_boot_argn("op2dyldins", &on, sizeof(on));
+	}
+	if (!on || path == NULL) {
+		return NULL;
+	}
+	const char *base = path;
+	for (const char *c = path; *c != '\0'; c++) {
+		if (*c == '/') {
+			base = c + 1;
+		}
+	}
+	int i;
+	for (i = 0; names[i] != NULL; i++) {
+		if (strcmp(base, names[i]) == 0) {
+			break;
+		}
+	}
+	if (names[i] == NULL) {
+		return NULL;
+	}
+	vnode_t vp = NULLVP;
+	if (vnode_lookup(OP2_DYLD_INSERT_LIB, 0, &vp, vfs_context_current()) != 0) {
+		if (logged < 10) {
+			logged++;
+			printf("OP2 DYLDINS: %s not inserted into %s: the file is missing\n", OP2_DYLD_INSERT_LIB, base);
+			op2_keep("OP2 DYLDINS: not inserted into %s: file missing", base);
+		}
+		return NULL;
+	}
+	vnode_put(vp);
+	if (logged < 10) {
+		logged++;
+		printf("OP2 DYLDINS: %s inserted into %s\n", OP2_DYLD_INSERT_LIB, base);
+		op2_keep("OP2 DYLDINS: inserted into %s", base);
+	}
+	return "DYLD_INSERT_LIBRARIES=" OP2_DYLD_INSERT_LIB;
+}
+#endif
+
 static int
 exec_extract_strings(struct image_params *imgp)
 {
@@ -5412,6 +5521,43 @@ exec_extract_strings(struct image_params *imgp)
 		imgp->ip_argspace -= new_ptr_size; /* to hold envv[] entry */
 		imgp->ip_envc++;
 	}
+
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	{
+		const char *ins = op2_dyld_insert_for(imgp->ip_strings + strlen(EXECUTABLE_KEY));
+		if (ins != NULL && imgp->ip_argspace >= (int)(strlen(ins) + 1 + (size_t)new_ptr_size)) {
+			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(ins), UIO_SYSSPACE, TRUE);
+			if (error) {
+				goto bad;
+			}
+			imgp->ip_argspace -= new_ptr_size;
+			imgp->ip_envc++;
+			/*
+			 * 2026-12-08 HEIC self-test: SpringBoard's os_log lines also to stderr (libsystem_trace reads
+			 * OS_ACTIVITY_DT_MODE at start; mediaserverd too), where libop2video forwards the decoder-related ones to
+			 * the kernel log. op2dtmode=0 off.
+			 */
+			static int dtmode = -1;
+			if (dtmode < 0) {
+				dtmode = 1;
+				PE_parse_boot_argn("op2dtmode", &dtmode, sizeof(dtmode));
+			}
+			const char *exe = imgp->ip_strings + strlen(EXECUTABLE_KEY);
+			size_t el = strlen(exe);
+			static const char dt[] = "OS_ACTIVITY_DT_MODE=YES";
+			if (dtmode && ((el >= 12 && strcmp(exe + el - 12, "/SpringBoard") == 0) ||
+			    (el >= 13 && strcmp(exe + el - 13, "/mediaserverd") == 0)) &&
+			    imgp->ip_argspace >= (int)(sizeof(dt) + (size_t)new_ptr_size)) {
+				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(dt), UIO_SYSSPACE, TRUE);
+				if (error) {
+					goto bad;
+				}
+				imgp->ip_argspace -= new_ptr_size;
+				imgp->ip_envc++;
+			}
+		}
+	}
+#endif
 
 	/* Save space for envv[] NULL terminator */
 	if (imgp->ip_argspace < new_ptr_size) {
