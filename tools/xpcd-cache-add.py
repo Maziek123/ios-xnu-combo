@@ -6,7 +6,7 @@ in section __TEXT,__xpcd_cache whose LaunchDaemons dict maps each job plist's pa
 into /System/Library/LaunchDaemons is not seen unless it is in here too (boot-arg launchd_unsecure_cache=1 lets
 launchd take a cache that is no longer Apple's). The new plist is padded to the section's exact size (zeros
 between the objects and the offset table, the trailer pointing past them), so the file can be rewritten in
-place by tools/op2hfs.py.
+place by tools/op2hfsw.py write.
    xpcd-cache-add.py IN.dylib OUT.dylib JOB.plist [JOB.plist ...]
 """
 import plistlib, struct, sys

@@ -2,7 +2,7 @@
 
 **Date:** November 10, 2026  
 **Target Hardware:** OnePlus 2 (`ONE A2003`, MSM8994 v2.1, 4GB LPDDR4, 64GB eMMC 5.0)  
-**Host & Device Serial:** macOS host, ADB/Fastboot Target `ebd7ee57`  
+**Host & Device Serial:** macOS host, ADB/Fastboot Target `<serial>`  
 **OS Target:** Apple iOS 12.5.7 (`16H81`, Darwin 18.7.0 `xnu-4903.270.47`)  
 **Silicon State:** 100% Physical Hardware Execution (No Emulators, No Simulators, No QEMU)  
 **Primary Log Artifact:** `logs/hardware-milestone25-50min-soak-verified.log` (224,224 bytes harvested via SRAM ramoops)

@@ -3,7 +3,7 @@
 # print a short health summary (CPU clock, display perf, crashes, panics).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SERIAL="${SERIAL:-ebd7ee57}"
+SERIAL="${SERIAL:?set SERIAL=<serial>, the phone serial from adb devices: none is kept in the repo}"
 OUT="logs/daily-$(date +%Y%m%d-%H%M%S).log"
 adb -s "$SERIAL" wait-for-recovery 2>/dev/null || adb -s "$SERIAL" wait-for-device
 adb -s "$SERIAL" pull /sys/fs/pstore/console-ramoops-0 "$OUT" >/dev/null

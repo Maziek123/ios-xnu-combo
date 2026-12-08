@@ -8,7 +8,7 @@ import time
 import os
 import sys
 
-SERIAL = "ebd7ee57"
+SERIAL = os.environ.get("SERIAL") or sys.exit("set SERIAL=<serial> (your phone's serial, from adb devices); none is kept in the repo")
 BOOT_IMG = "out/xnu-boot.img"
 RECOVERY_IMG = "backup/recovery.img"
 RAMOOPS_LOG = "logs/hardware-phase5-ramoops.log"

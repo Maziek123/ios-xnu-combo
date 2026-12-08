@@ -3,6 +3,13 @@
 # Needs: phone in TWRP, sudo password (for file ownership on the image).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# 2026-12-08: this writes an iOS 12 image over the WHOLE userdata partition. On the iOS 15 phone that wipes iOS 15,
+# so it runs only when asked for by name: OP2_IOS12_FLASH=1 tools/rootfs-journal.sh
+if [ "${OP2_IOS12_FLASH:-}" != "1" ]; then
+  echo "rootfs-journal.sh flashes an iOS 12 rootfs over all of userdata (wipes iOS 15). Refusing;" >&2
+  echo "run it as OP2_IOS12_FLASH=1 tools/rootfs-journal.sh only for the iOS 12 port." >&2
+  exit 1
+fi
 SRC=out/ios12-userdata-fixA.dmg
 DST=out/ios12-userdata-r5.dmg
 MNT=/tmp/op2root

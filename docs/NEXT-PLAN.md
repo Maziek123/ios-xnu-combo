@@ -41,7 +41,7 @@ There is NO thermal management in our kernel at all.
 - Kernel cmdline must stay < 250 bytes (tools/build-daily.sh refuses). Short boot-arg names.
 - The log is ramoops, ~260 KB: early lines get overwritten in long rounds. Keep messages terse; the most important
   facts should be printed late too (e.g. in op2_emmc_dump_stats at deadline).
-- Phone files are edited from TWRP with tools/op2hfs.py (`ls`, `cat`, `read`, `write`), in place only: a file can
+- Phone files are edited from TWRP with tools/op2hfsw.py (`ls`, `cat`, `read`, `write`; it replaced op2hfs.py on 2026-12-08), in place only: a file can
   not grow or be created. Install binaries into the padded slots (op2mtl.dylib 24 MB, OP2Metal 1 MB). Always
   write from a frozen copy (out/*.installed) and read back + cmp. op2hfs now follows the catalog's extents (the
   catalog grew a second extent; the old code read garbage).

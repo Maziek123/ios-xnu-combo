@@ -122,7 +122,7 @@ if ninja -C build src/gallium/drivers/freedreno/air_run > ninja.log 2>&1; then
 else
 	echo "mesa-ios.sh: air_run did not build (ninja.log); going on to op2mtl" >&2
 fi
-# the phone's copy is rewritten in place (tools/op2hfs.py), which cannot grow a file: say when it would not fit
+# the phone's copy is rewritten in place (tools/op2hfsw.py write), which cannot grow a file: say when it would not fit
 ONDEV=9414816
 [ ! -f out/air_run ] || [ "$(stat -f %z out/air_run)" -le $ONDEV ] || echo "mesa-ios.sh: WARNING: bigger than the phone's /usr/local/bin/op2-air-run ($ONDEV bytes)"
 

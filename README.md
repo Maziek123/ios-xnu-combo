@@ -93,9 +93,9 @@ a full `fastboot flash userdata` (12.9 GB written to the eMMC), so it is done ra
 
 For small changes, `tools/op2hfsw.py` adds folders and files to the phone's volume in place over adb (TWRP):
 it replays the HFS journal exactly as the kernel would, inserts catalog records, marks the allocation bitmap,
-updates both volume headers and saves every block it overwrites (`undo`). (`tools/op2hfs.py`, from `main`, overwrites
-same-size files in place but has the iOS 12 volume's catalog position built in, so it does not work on the iOS 15
-volume as it is.)
+updates both volume headers and saves every block it overwrites (`undo`). It also reads files (`ls`, `read`, `cat`)
+and overwrites existing files in place (`write PATH OFF FILE` for padded slots, `rewrite` for small files); it
+replaced `tools/op2hfs.py` (removed 2026-12-08). Every command takes the phone as `--adb <serial>`.
 
 ### Safety rules (the phone is hard to recover)
 

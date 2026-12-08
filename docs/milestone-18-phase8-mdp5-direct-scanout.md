@@ -107,7 +107,7 @@ flowchart TD
 
 ## Empirical Silicon Verification
 
-Physical verification was executed on OnePlus 2 (`ONE A2003`, serial `ebd7ee57`) running XNU 4903.270.47 with boot arguments:
+Physical verification was executed on OnePlus 2 (`ONE A2003`, serial `<serial>`) running XNU 4903.270.47 with boot arguments:
 `-v cpus=4 keepsyms=1 op2_deadline=600 rd=emmcroot0 emmcroot=userdata rootrw=1 emmcrw=1 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 op2fb_client_ui=1 op2_tapms=30000 op2fb_keepon=1 metal=2 gpu=1 gpu_hw=1`
 
 ### 1. Framebuffer Dump Statistics (`op2_fb_dump_stats`)

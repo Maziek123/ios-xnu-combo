@@ -71,8 +71,8 @@ handled inside `tools/build-toybox.sh`.
 5. `bash tools/round.sh` (section 5).
 
 Later updates go in place, without rebuilding the rootfs: `bash tools/build-op2shell.sh --install` for the
-launcher, `tools/op2hfs.py write <path> 0 <file>` for anything with a slot (OP2Metal, op2mtl).
-`op2hfs.py` grows a file only up to the blocks already allocated to it.
+launcher, `tools/op2hfsw.py --adb <serial> write <path> 0 <file>` for anything with a slot (OP2Metal, op2mtl).
+`write` grows a file only up to the blocks already allocated to it. (`tools/op2hfs.py` did this before 2026-12-08.)
 
 Do not add jobs or dylibs to SpringBoard. A 2026-11 experiment that injected code into SpringBoard through the
 launchd cache (`DYLD_INSERT_LIBRARIES`) slowed the UI and locked the passcode; it was removed. The clean

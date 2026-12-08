@@ -18,6 +18,16 @@ Commands:  info                                  volume, journal and catalog sum
            replay                                replay the journal and mark it empty
            mkdir PATH [--mode 755 --uid 0 --gid 0]
            put LOCALFILE PATH [--mode 644 --uid 0 --gid 0]   create PATH (must not exist)
+           read PATH OFF LEN OUTFILE             copy bytes of a file to the Mac (journal applied in memory only)
+           cat PATH [OFF [LEN]]                  the same to stdout
+           write PATH OFF INFILE                 overwrite bytes of an existing file in place (a slot): only the
+                                                 blocks it already has; the size grows up to them (the old
+                                                 tools/op2hfs.py write, with backups, undo and the journal check)
+           rewrite LOCALFILE PATH                new contents for a small existing file, inside its own blocks
+                                                 (size, dates; owner, mode, xattrs kept); refuses hard links,
+                                                 compressed files, resource forks, data that does not fit
+           delete PATH                           remove a plain file (catalog file + thread record, its blocks);
+                                                 refuses folders, hard links, xattrs, resource forks, >8 extents
            ls PATH
 Options:   --dry-run   stage everything, print what would be written, write nothing
            --backup DIR   where original blocks are saved (default logs/hfsw-backup/<time>)
@@ -571,6 +581,26 @@ class Catalog:
             self.dirty.add(parent.num)
             self._fix_up(path, level - 1, changed)
 
+    def remove(self, key):
+        """delete the leaf record with this key; refuses to empty a leaf (node freeing is not supported)"""
+        path = self.find_path(key)
+        leaf = path[-1][0]
+        idx = [i for i, r in enumerate(leaf.recs) if key_of(r) == key]
+        if not idx:
+            die('catalog record to remove not found')
+        if len(leaf.recs) == 1:
+            die('removing the last record of leaf node %d is not supported' % leaf.num)
+        del leaf.recs[idx[0]]
+        self.dirty.add(leaf.num)
+        self.leaf_records -= 1
+        # the leaf's first key changed: the index keys that point at it follow, as far up as it was first
+        level, pos = len(path) - 1, idx[0]
+        while pos == 0 and level > 0:
+            parent, pi = path[level - 1]
+            parent.recs[pi] = self._index_rec(path[level][0])
+            self.dirty.add(parent.num)
+            level, pos = level - 1, pi
+
     def replace(self, key, data):
         leaf = self.find_path(key)[-1][0]
         for i, r in enumerate(leaf.recs):
@@ -635,6 +665,14 @@ class Bitmap:
                 die('block %d already allocated' % b)
             self.dev.write(o, bytes([cur | m]), 1)
 
+    def free(self, start, n):
+        for b in range(start, start + n):
+            o, m = self.bit_loc(b)
+            cur = self.dev.read(o, 1)[0]
+            if not (cur & m):
+                die('block %d already free' % b)
+            self.dev.write(o, bytes([cur & ~m & 0xff]), 1)
+
 
 # ---------------------------------------------------------------------------------------------------------------
 # the volume
@@ -686,6 +724,108 @@ class Volume:
         vh.u32(0x14, hfs_now())                  # modifyDate
         self.dev.write(1024, bytes(vh.raw), 4)
         self.dev.write(self.alt_off, bytes(vh.raw), 4)
+
+    def file_data(self, path):
+        """(catalog, key, record, logical size, allocated blocks, extents) of a plain file's data fork. Refuses
+        hard links, compressed files, resource forks and files whose extents overflow the catalog record."""
+        parts = [p for p in path.split('/') if p]
+        if not parts:
+            die('empty path')
+        par = self.resolve('/'.join(parts[:-1]))
+        if par is None:
+            die('parent folder missing')
+        cat = Catalog(self.dev, self.vh)
+        key = cat_key(par[0], parts[-1])
+        rec = cat.lookup(par[0], parts[-1])
+        if rec is None:
+            die('/%s not found' % path.strip('/'))
+        t, flags = struct.unpack_from('>HH', rec, 0)
+        if t != 2:
+            die('not a file')
+        if flags & 0x20:
+            die('a hard link: not supported')
+        if rec[41] & 0x20:
+            die('HFS-compressed (UF_COMPRESSED): not supported')
+        if struct.unpack_from('>Q', rec, 168)[0] != 0:
+            die('has a resource fork: not supported')
+        size, _, tblocks = struct.unpack_from('>QII', rec, 88)
+        exts = [struct.unpack_from('>II', rec, 88 + 16 + 8 * i) for i in range(8)]
+        if sum(n for _, n in exts) != tblocks:
+            die('extents overflow the catalog record: not supported')
+        return cat, key, rec, size, tblocks, exts
+
+    @staticmethod
+    def _fblock(exts, fb):
+        for s, n in exts:
+            if fb < n:
+                return s + fb
+            fb -= n
+        die('file block %d beyond the extents' % fb)
+
+    def read_file(self, path, off, length):
+        """bytes [off, off+length) of a file, clipped to its logical size (2026-12-08, op2hfs.py's read)"""
+        _, _, _, size, _, exts = self.file_data(path)
+        end = size if length is None else min(size, off + length)
+        out = bytearray()
+        pos = off
+        while pos < end:
+            fb, o = divmod(pos, BS)
+            n = min(BS - o, end - pos)
+            out += self.dev.read(self._fblock(exts, fb) * BS + o, n)
+            pos += n
+        return bytes(out)
+
+    def write_in_place(self, path, off, data):
+        """write data at off inside the blocks the file already has (op2hfs.py's write, 2026-12-08): only the
+        touched blocks; the logical size grows if the data ends past it (never past the allocation)"""
+        self.require_clean_journal()
+        cat, key, rec, size, tblocks, exts = self.file_data(path)
+        if off + len(data) > tblocks * BS:
+            die('%d bytes at %d do not fit in the file\'s %d block(s) (%d bytes)'
+                % (len(data), off, tblocks, tblocks * BS))
+        pos = 0
+        while pos < len(data):
+            fb, o = divmod(off + pos, BS)
+            n = min(BS - o, len(data) - pos)
+            dblk = self._fblock(exts, fb)
+            blk = bytearray(self.dev.read(dblk * BS, BS))
+            blk[o:o + n] = data[pos:pos + n]
+            self.dev.write(dblk * BS, bytes(blk), 0)
+            pos += n
+        new = bytearray(rec)
+        if off + len(data) > size:
+            struct.pack_into('>Q', new, 88, off + len(data))
+        now = hfs_now()
+        struct.pack_into('>II', new, 16, now, now)      # contentModDate, attributeModDate
+        cat.replace(key, bytes(new))
+        cat.stage()
+        self.stage_vh(0, 0, 0, self.vh.u32(0x40), None)
+        return size, max(size, off + len(data))
+
+    def rewrite(self, path, data):
+        """replace a small file's contents inside the blocks it already has (2026-12-08): new data, new logical
+        size, content/attribute dates; owner, mode, flags, extended attributes and the allocation stay as they are.
+        Refuses hard links, compressed files, resource forks, overflow extents and data that does not fit."""
+        self.require_clean_journal()
+        cat, key, rec, size, tblocks, exts = self.file_data(path)
+        if tblocks == 0 or tblocks > 16:
+            die('%d allocated blocks: only small allocated files' % tblocks)
+        if len(data) > tblocks * BS:
+            die('%d bytes do not fit in the file\'s %d block(s)' % (len(data), tblocks))
+        pad = data + b'\0' * (tblocks * BS - len(data))
+        pos = 0
+        for s, n in exts:
+            if n:
+                self.dev.write(s * BS, pad[pos:pos + n * BS], 0)
+                pos += n * BS
+        new = bytearray(rec)
+        struct.pack_into('>Q', new, 88, len(data))
+        now = hfs_now()
+        struct.pack_into('>II', new, 16, now, now)      # contentModDate, attributeModDate
+        cat.replace(key, bytes(new))
+        cat.stage()
+        self.stage_vh(0, 0, 0, self.vh.u32(0x40), None)
+        return size, len(data), tblocks
 
     def add(self, path, mode, uid, gid, data=None):
         """create a folder (data None) or a file at path; the parent must exist; path must not"""
@@ -752,6 +892,62 @@ class Volume:
         self.stage_vh(0 if is_dir else 1, 1 if is_dir else 0, nblocks, cnid + 1, next_alloc)
         return cnid, start, nblocks
 
+    def delete(self, path):
+        """remove the plain file at path: file + thread records, its data blocks; parent valence and VH counts"""
+        self.require_clean_journal()
+        parts = [p for p in path.split('/') if p]
+        if not parts:
+            die('empty path')
+        name = parts[-1]
+        par = self.resolve('/'.join(parts[:-1]))
+        if par is None:
+            die('parent folder missing')
+        pid = par[0]
+        cat = Catalog(self.dev, self.vh)
+        rec = cat.lookup(pid, name)
+        if rec is None:
+            die('/%s not found' % path.strip('/'))
+        t, flags = struct.unpack_from('>HH', rec, 0)
+        if t != 2:
+            die('not a plain file (record type %d)' % t)
+        cnid, = struct.unpack_from('>I', rec, 8)
+        if flags & ~0x82:
+            die('file flags %#x (locked, xattrs, security, link chain...): not supported' % flags)
+        if rec[48:52] in (b'hlnk', b'slnk'):
+            die('hard or symbolic link: not supported')
+        lsize, _, total = struct.unpack_from('>QII', rec, 88)
+        exts = [struct.unpack_from('>II', rec, 104 + 8 * i) for i in range(8)]
+        if sum(c for _, c in exts) != total:
+            die('file has extents in the overflow file: not supported')
+        if struct.unpack_from('>Q', rec, 168)[0] or struct.unpack_from('>I', rec, 168 + 12)[0]:
+            die('file has a resource fork: not supported')
+        th = cat.lookup(cnid, '')
+        if th is None or struct.unpack_from('>H', th, 0)[0] != 4 or struct.unpack_from('>I', th, 4)[0] != pid:
+            die('thread record of CNID %d missing or wrong' % cnid)
+        bmp = Bitmap(self.dev, self.vh)
+        for s0, c in exts:
+            if c:
+                bmp.free(s0, c)
+        cat.remove(cat_key(pid, name))
+        cat.remove(cat_key(cnid, ''))
+        now = hfs_now()
+        if pid != 1:
+            pthread = cat.lookup(pid, '')
+            if pthread is None:
+                die('parent thread record missing')
+            gp, nl = struct.unpack_from('>IH', pthread, 4)
+            pname = pthread[10:10 + 2 * nl].decode('utf-16-be')
+            pr = bytearray(cat.lookup(gp, pname))
+            v, = struct.unpack_from('>I', pr, 4)
+            if v == 0:
+                die('parent valence already 0')
+            struct.pack_into('>I', pr, 4, v - 1)
+            struct.pack_into('>I', pr, 16, now)
+            cat.replace(cat_key(gp, pname), bytes(pr))
+        cat.stage()
+        self.stage_vh(-1, 0, -total, self.vh.u32(0x40), None)
+        return cnid, lsize, exts, total
+
     def _folder_counts(self, prec):
         return prec is not None and bool(struct.unpack_from('>H', prec, 2)[0] & 0x10)
 
@@ -805,7 +1001,28 @@ def main():
             dev.write(off, data, 3)
         dev.write(j.off, j.header_with(pos), 4)
         dev.flush('journal replay (%d blocks from the journal)' % len(writes))
-    elif a.cmd == 'ls':
+    elif a.cmd in ('ls', 'read', 'cat'):
+        # reads see what the kernel would see at its next mount: the journal's transactions are applied in memory
+        # only (staged, never flushed)
+        j = vol.journal()
+        if j is not None and not j.empty():
+            writes, _ = j.plan()
+            for off, data in writes:
+                dev.write(off, data, 3)
+            vol = Volume(dev)
+            vh = vol.vh
+        if a.cmd == 'read':
+            if len(a.args) != 4:
+                die('read PATH OFF LEN OUTFILE')
+            data = vol.read_file(a.args[0], int(a.args[1], 0), int(a.args[2], 0))
+            open(a.args[3], 'wb').write(data)
+            print('op2hfsw: read %d bytes of %s -> %s' % (len(data), a.args[0], a.args[3]))
+            return
+        if a.cmd == 'cat':
+            off = int(a.args[1], 0) if len(a.args) > 1 else 0
+            ln = int(a.args[2], 0) if len(a.args) > 2 else None
+            sys.stdout.buffer.write(vol.read_file(a.args[0], off, ln))
+            return
         r = vol.resolve(a.args[0])
         if r is None:
             die('not found')
@@ -823,6 +1040,21 @@ def main():
         data = open(a.args[0], 'rb').read()
         cnid, start, n = vol.add(a.args[1], mode, a.uid, a.gid, data)
         dev.flush('put %s -> %s (%d bytes, CNID %d, blocks %d+%d)' % (a.args[0], a.args[1], len(data), cnid, start, n))
+    elif a.cmd == 'write':
+        if len(a.args) != 3:
+            die('write PATH OFF INFILE')
+        data = open(a.args[2], 'rb').read()
+        old, new = vol.write_in_place(a.args[0], int(a.args[1], 0), data)
+        dev.flush('write %s at %s <- %s (%d bytes; size %d -> %d)' % (a.args[0], a.args[1], a.args[2], len(data),
+                                                                       old, new))
+    elif a.cmd == 'rewrite':
+        data = open(a.args[0], 'rb').read()
+        old, new, n = vol.rewrite(a.args[1], data)
+        dev.flush('rewrite %s <- %s (%d -> %d bytes in its %d block(s))' % (a.args[1], a.args[0], old, new, n))
+    elif a.cmd == 'delete':
+        cnid, size, exts, total = vol.delete(a.args[0])
+        dev.flush('delete %s (CNID %d, %d bytes, %d block(s) freed: %s)'
+                  % (a.args[0], cnid, size, total, ' '.join('%d+%d' % e for e in exts if e[1])))
     else:
         die('unknown command %s' % a.cmd)
 

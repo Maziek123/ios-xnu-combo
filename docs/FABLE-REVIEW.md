@@ -213,7 +213,7 @@ In `OP2Framebuffer.cpp`, in the copy path after the source surface is known (`:1
 at most once every 20 s when a new frame arrived, max 8 per boot, wake a kernel thread that writes the **source
 surface** (1242x2208 BGRA, after the cache invalidate) to `/private/var/tmp/op2fb-<n>.bgra` with `vnode_open` /
 `vn_rdwr`. Never write from the swap path itself. Log `OP2 FB DUMP: n=<n> present=<p> crc=<crc32>`.
-On the Mac: `tools/op2fb-pull.sh` reads the files with `tools/op2hfs.py read` from TWRP and converts to PNG
+On the Mac: `tools/op2fb-pull.sh` reads the files with `tools/op2hfsw.py read` (then `tools/op2hfs.py`) from TWRP and converts to PNG
 (`python3 -c` with zlib, or `ffmpeg -f rawvideo -pix_fmt bgra -s 1242x2208`).
 Because it sits in the kernel's display path it works identically on CPU boots: **a CPU boot gives the reference
 image, a `metal=2` boot the test image, and `compare` or a 20-line script gives the diff.** The CRC in the log also
@@ -221,7 +221,7 @@ tells, without pulling anything, whether two boots drew the same frame.
 
 ### C3. On-device Metal self-test (`userland/OP2Metal/mtl_selftest.m`, run by the existing `com.op2.air-run` job)
 Public Metal API only, so it tests the shim and op2mtl together. Each test prints one line `T<nn> PASS|FAIL name got
-want` to stdout (the job's `StandardOutPath`, read back with `op2hfs.py`) and to the kernel log. Start from
+want` to stdout (the job's `StandardOutPath`, read back with `op2hfsw.py read`) and to the kernel log. Start from
 `userland/op2mtl/op2mtl_test.c` (scene and checks) and `tools/g5a-op2mtl-test-job.plist`. Let the shim show the
 device to this program at `metal>=1` (`shownToThisProcess`, `OP2Metal.m:2568`: add its name next to `metal_test`).
 Tests, in this order (each is a bug we had or a peer had):

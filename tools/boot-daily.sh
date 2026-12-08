@@ -3,7 +3,7 @@
 # fastboot and RAM-boots out/xnu-boot.img. Never flashes anything.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SERIAL="${SERIAL:-ebd7ee57}"
+SERIAL="${SERIAL:?set SERIAL=<serial>, the phone serial from adb devices: none is kept in the repo}"
 adb -s "$SERIAL" shell "printf 'boot-recovery\0' | dd of=/dev/block/bootdevice/by-name/misc bs=14 count=1 conv=notrunc" 2>/dev/null
 echo -n "BCB cookie: "; adb -s "$SERIAL" shell "dd if=/dev/block/bootdevice/by-name/misc bs=1 count=13 2>/dev/null"; echo
 adb -s "$SERIAL" reboot bootloader

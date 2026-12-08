@@ -43,3 +43,17 @@
 /tools/camgrab/movframes
 /tools/camgrab/bands
 .DS_Store
+# 2026-12-08 cleanup: nothing under out/ is tracked any more (the shim objects, payload and ADT were build output
+# from the first commit), nor the build log, Python caches, or todo/ (a 2026-12-05 copy of work committed since)
+/out/
+/build.log
+__pycache__/
+/todo/
+# Apple's binaries are not redistributed: the iPhone 6s Plus device tree tools/mkadt.py reads (from the iOS 15.6 IPSW,
+# DeviceTree.n66ap.im4p, LZFSE) and QuartzCore's metallib, plus what was built from them
+/research/ipsw-12/
+/research/ipsw-15/
+/research/ios15-metallib/QuartzCore.metallib
+/research/ios15-metallib/fcnames
+/research/ios15-metallib/obj/
+/tools/dsc15/*.o

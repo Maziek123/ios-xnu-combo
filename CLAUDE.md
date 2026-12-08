@@ -37,7 +37,11 @@ claims were wrong ("0 crashes", "verified" milestones driven by a scripted fake 
 - Don't touch CPU voltage beyond the stock values in op2_cpu_boost (APC0 1.145 V, MX super-turbo).
 - The kernel source (xnu/) is tracked in this repo: back up a file before editing it (kernel-backup/<round>/pre/).
 
-## Loop
+## Loop (iOS 12, branch main ONLY)
+On ios15 these are wrong: round.sh builds the iOS 12 kernel (xnu-4903), and rootfs-journal.sh would overwrite the
+whole userdata partition with an iOS 12 image, wiping iOS 15 (it refuses unless OP2_IOS12_FLASH=1). For iOS 15 use
+docs/HANDOVER-IOS15.md section 3: tools/build-ios15-i2.sh, then SERIAL=<serial> tools/boot-daily.sh / pull-log.sh;
+phone files with tools/op2hfsw.py --adb <serial> (never flash userdata). No serial is kept in the repo.
     bash tools/round.sh            # build + RAM-boot + wait for reset + save log (DEADLINE=900 default)
     logs/last-summary.txt, logs/daily-*.log   # results
     bash tools/rootfs-journal.sh   # rebuild + flash journaled rootfs from out/ios12-userdata-fixA.dmg

@@ -28,13 +28,15 @@ strip -x out/shell/build/op2shell && codesign -s - -i com.op2.air-run --force ou
 ls -l out/shell/build/dash out/shell/build/op2shell
 if [ "${1:-}" = "--install" ]; then
   SLOT=/usr/local/bin/op2-air-run
-  SIZE=$(python3 -I tools/op2hfs.py ls /usr/local/bin >/dev/null && python3 -I -c "
-import sys; sys.path.insert(0,'tools'); import op2hfs; print(op2hfs.resolve('$SLOT')[3])")
+  : "${SERIAL:?set SERIAL=<serial>, the phone serial from adb devices}"
+  SIZE=$(python3 -I tools/op2hfsw.py --adb "$SERIAL" ls /usr/local/bin | awk '$4=="op2-air-run"{print $3}')
+  [ -n "$SIZE" ] || { echo "no $SLOT on the phone" >&2; exit 1; }
   n=$(stat -f %z out/shell/build/op2shell)
   [ "$n" -le "$SIZE" ] || { echo "op2shell $n > slot $SIZE" >&2; exit 1; }
   python3 -I -c "
 import sys; d=open('out/shell/build/op2shell','rb').read(); open('out/shell/build/op2shell.padded','wb').write(d+b'\\0'*($SIZE-len(d)))"
-  python3 -I tools/op2hfs.py write "$SLOT" 0 out/shell/build/op2shell.padded
-  python3 -I tools/op2hfs.py read "$SLOT" 0 "$SIZE" out/shell/build/check >/dev/null
+  python3 -I tools/op2hfsw.py --adb "$SERIAL" replay
+  python3 -I tools/op2hfsw.py --adb "$SERIAL" write "$SLOT" 0 out/shell/build/op2shell.padded
+  python3 -I tools/op2hfsw.py --adb "$SERIAL" read "$SLOT" 0 "$SIZE" out/shell/build/check >/dev/null
   cmp out/shell/build/check out/shell/build/op2shell.padded && echo "installed over $SLOT ($n bytes, slot $SIZE), verified"
 fi

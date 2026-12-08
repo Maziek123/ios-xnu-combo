@@ -231,7 +231,7 @@ def tweak_prefs(root):
 def tweak_gpu_slots(root):
     """
     GPU userland slots (2026-12-05), as main's tools/rootfs_g5.py: every file the GPU work iterates on gets a generous
-    zero-padded slot once, here, and later builds are copied over it in place on the phone (tools/op2hfs.py), with no
+    zero-padded slot once, here, and later builds are copied over it in place on the phone (tools/op2hfsw.py write), with no
     new files and no reflash. Zero padding after a Mach-O is harmless to dyld; an all-zero slot = not installed.
       /System/Library/Extensions/OP2Metal.bundle   Info.plist, OP2Metal.clients, OP2Metal: the iOS 15 build
                                                    (userland/OP2Metal/build-ios15.sh) in a 2 MiB slot

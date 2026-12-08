@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 import subprocess
 import time
+import os
 import sys
 
-SERIAL = "ebd7ee57"
+SERIAL = os.environ.get("SERIAL") or sys.exit("set SERIAL=<serial> (your phone's serial, from adb devices); none is kept in the repo")
 RECOVERY_IMG = "backup/recovery.img"
 
 print(f"[LISTENER] Watching for OnePlus 2 ({SERIAL}) in fastboot or recovery mode...", flush=True)

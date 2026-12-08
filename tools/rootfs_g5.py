@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """G5: room on a mounted iOS rootfs for the GPU Metal driver: rootfs_g5.py <mountpoint>
 
-tools/op2hfs.py writes files on the phone IN PLACE and cannot grow them, so every file the G5 work iterates on
+tools/op2hfsw.py write (op2hfs.py before 2026-12-08) writes files on the phone IN PLACE and cannot grow them, so every file the G5 work iterates on
 gets a generous zero-padded slot here, once, and afterwards is replaced over adb in seconds:
    /usr/local/lib/op2mtl.dylib                         24 MiB of zeros: the driver library (Mesa fd4 + AIR front end
                                                        behind a C API), loaded by OP2Metal with dlopen; all zeros =

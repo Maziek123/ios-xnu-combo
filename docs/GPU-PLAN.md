@@ -111,7 +111,7 @@ How it is built and run:
     tools/xpcd-cache-add.py           # iOS 12 launchd loads jobs ONLY from xpcd_cache.dylib (section __xpcd_cache,
                                       # a bplist); a plist dropped in LaunchDaemons is ignored. The job is added there,
                                       # padded to the section's size, written in place (original: backup/rootfs/xpcd_cache.dylib.orig)
-    output: /private/var/tmp/air on the phone (read from TWRP with tools/op2hfs.py); /dev/console does not reach ramoops
+    output: /private/var/tmp/air on the phone (read from TWRP with tools/op2hfsw.py read); /dev/console does not reach ramoops
 Kernel fixes this needed: MSM_PARAM_GPU_ID = 430 (was the chip id: Mesa refused the GPU); GEM_MADVISE (retained);
 SUBMITQUEUE_QUERY (unsupported, quietly). SP/TP power (gpu_init bit 16) is now on by default and stable (POWER_STATUS
 bit 20 set, full runs, G0/G1 still pass).
@@ -316,7 +316,7 @@ Design:
 - Every G5 boot with gpu_xl=1. The cmdline has room for metal=2 or gpu_xl=1, not both: flip gpu_xl's default or
   free bytes before G5 boots.
 - Room on the rootfs: tools/rootfs_g5.py (run by tools/rootfs-journal.sh, needs sudo, ONCE) makes a 24 MiB zero slot
-  for op2mtl.dylib and gives OP2Metal a 1 MiB slot; after that both are replaced in place by tools/op2hfs.py.
+  for op2mtl.dylib and gives OP2Metal a 1 MiB slot; after that both are replaced in place by tools/op2hfsw.py write (op2hfs.py before 2026-12-08).
 
 ## G5a-1 (2026-11-11): op2mtl, the driver core: CA's own pipeline draws on the phone (logs/g5a-op2mtl-2.txt)
 userland/op2mtl/: op2mtl.h (the C API, Metal's own enum values), op2mtl.c (air_run's proven draw path behind it),
