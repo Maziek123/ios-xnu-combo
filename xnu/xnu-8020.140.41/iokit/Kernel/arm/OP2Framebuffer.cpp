@@ -84,6 +84,145 @@ op2_gpu_renders(void)
 	return cached != 0;
 }
 
+/*
+ * Software rendering (no metal>=2; 2026-12-08, round swrender-20261208): damage-tracked copy into the panel buffers.
+ * The full 1080x1920 copy (8.3 MB into the write-combined carveout) cost ~25 ms a present on the workloop thread
+ * (FB PERF avg=24.7-28 ms, logs/daily-20261206-210919.log, daily-20261207-195925.log): half a core at ~20 fps next
+ * to CoreAnimation's render thread on the other. Each panel buffer keeps a 64-bit hash per row segment of what it
+ * holds; a present hashes the source segment (cached reads) and writes only the segments whose hash differs from the
+ * destination buffer's. A one-word change always changes a segment's hash (each step of the hash is a bijection);
+ * anything else that writes a panel buffer (boot progress bar, downsample, partial frames) invalidates its hashes.
+ * Never used on the GPU path (metal>=2: copy unchanged). Boot-arg op2fb_damage=0: the plain full copy.
+ */
+#define OP2_FB_DMG_SEGS 4                    /* segments per row (1080 px: 270 px = 1080 bytes each) */
+static uint64_t *op2_fb_dmg_hash[2];         /* [panel buffer][row * SEGS + seg] */
+static uint32_t op2_fb_dmg_rows;             /* rows the arrays hold */
+static bool op2_fb_dmg_valid[2];             /* buffer's hashes describe its content */
+static uint64_t op2_fb_dmg_frames, op2_fb_dmg_full, op2_fb_dmg_none, op2_fb_dmg_segs, op2_fb_dmg_copied, op2_fb_dmg_us;
+
+static bool
+op2_fb_damage_on(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		int a = 1;
+		PE_parse_boot_argn("op2fb_damage", &a, sizeof(a));
+		v = (a != 0 && !op2_gpu_renders()) ? 1 : 0;
+	}
+	return v == 1;
+}
+
+static inline void
+op2_fb_dmg_invalidate(int idx)   /* -1: both buffers */
+{
+	if (idx < 0 || idx > 1) {
+		op2_fb_dmg_valid[0] = op2_fb_dmg_valid[1] = false;
+	} else {
+		op2_fb_dmg_valid[idx] = false;
+	}
+}
+
+static inline uint64_t
+op2_fb_seg_hash(const uint64_t *p, uint32_t nwords)
+{
+	const uint64_t k1 = 0x9E3779B97F4A7C15ULL, k2 = 0xC2B2AE3D27D4EB4FULL;
+	uint64_t a = 0x243F6A8885A308D3ULL, b = 0x13198A2E03707344ULL;
+	uint32_t i = 0;
+	/* two independent chains (the multiplier latency overlaps); rotate before the multiply: clang turns a rotate of
+	 * a product into two multiplies, one per 64-bit word too many for the A53 */
+	for (; i + 2 <= nwords; i += 2) {
+		a ^= p[i];
+		a = ((a << 31) | (a >> 33)) * k1;
+		b ^= p[i + 1];
+		b = ((b << 27) | (b >> 37)) * k2;
+	}
+	if (i < nwords) {
+		a ^= p[i];
+		a = ((a << 31) | (a >> 33)) * k1;
+	}
+	return a ^ ((b << 32) | (b >> 32));
+}
+
+/*
+ * Copy a full frame (w x h, 32 bpp) into panel buffer idx, writing only changed segments. Returns false when it
+ * cannot (no memory, misaligned rows): the caller then does the plain copy and invalidates idx.
+ */
+static bool
+op2_fb_dmg_copy(uintptr_t src, uint32_t srcBpr, uintptr_t dst, uint32_t dstBpr, uint32_t w, uint32_t h, uint32_t idx)
+{
+	if (idx > 1 || w < OP2_FB_DMG_SEGS * 2 || h == 0 || ((src | srcBpr | dst | dstBpr) & 7) != 0) {
+		return false;
+	}
+	if (op2_fb_dmg_hash[0] == NULL || op2_fb_dmg_rows < h) {
+		uint64_t *n0 = (uint64_t *)IOMallocData((size_t)h * OP2_FB_DMG_SEGS * sizeof(uint64_t));
+		uint64_t *n1 = (uint64_t *)IOMallocData((size_t)h * OP2_FB_DMG_SEGS * sizeof(uint64_t));
+		if (n0 == NULL || n1 == NULL) {
+			if (n0 != NULL) {
+				IOFreeData(n0, (size_t)h * OP2_FB_DMG_SEGS * sizeof(uint64_t));
+			}
+			if (n1 != NULL) {
+				IOFreeData(n1, (size_t)h * OP2_FB_DMG_SEGS * sizeof(uint64_t));
+			}
+			return false;
+		}
+		for (int b = 0; b < 2; b++) {
+			if (op2_fb_dmg_hash[b] != NULL) {
+				IOFreeData(op2_fb_dmg_hash[b], (size_t)op2_fb_dmg_rows * OP2_FB_DMG_SEGS * sizeof(uint64_t));
+			}
+		}
+		op2_fb_dmg_hash[0] = n0;
+		op2_fb_dmg_hash[1] = n1;
+		op2_fb_dmg_rows = h;
+		op2_fb_dmg_invalidate(-1);
+	}
+	uint64_t t0 = mach_absolute_time();
+	bool valid = op2_fb_dmg_valid[idx];
+	uint64_t *hash = op2_fb_dmg_hash[idx];
+	uint32_t segw = (w / OP2_FB_DMG_SEGS) & ~1u;   /* even: segments start 8-byte aligned */
+	uint32_t copied = 0;
+	for (uint32_t y = 0; y < h; y++) {
+		const uint8_t *srow = (const uint8_t *)(src + (uint64_t)y * srcBpr);
+		uint8_t *drow = (uint8_t *)(dst + (uint64_t)y * dstBpr);
+		uint64_t *hrow = hash + (uint64_t)y * OP2_FB_DMG_SEGS;
+		uint32_t run = 0, runlen = 0;   /* byte offset and length of the pending run of changed segments */
+		for (uint32_t sg = 0; sg < OP2_FB_DMG_SEGS; sg++) {
+			uint32_t x0 = sg * segw;
+			uint32_t pw = (sg == OP2_FB_DMG_SEGS - 1) ? (w - x0) : segw;
+			uint64_t hv = op2_fb_seg_hash((const uint64_t *)(const void *)(srow + x0 * 4), (pw * 4) / 8);
+			if ((pw & 1) != 0) {   /* odd last segment: its final pixel */
+				hv ^= (uint64_t)*(const uint32_t *)(const void *)(srow + (x0 + pw - 1) * 4) * 0x100000001B3ULL;
+			}
+			if (valid && hrow[sg] == hv) {
+				if (runlen != 0) {
+					memcpy(drow + run, srow + run, runlen);
+					runlen = 0;
+				}
+				continue;
+			}
+			hrow[sg] = hv;
+			copied++;
+			if (runlen == 0) {
+				run = x0 * 4;
+			}
+			runlen += pw * 4;
+		}
+		if (runlen != 0) {
+			memcpy(drow + run, srow + run, runlen);
+		}
+	}
+	op2_fb_dmg_valid[idx] = true;
+	op2_fb_dmg_frames++;
+	op2_fb_dmg_segs += (uint64_t)h * OP2_FB_DMG_SEGS;
+	op2_fb_dmg_copied += copied;
+	if (copied == 0) {
+		op2_fb_dmg_none++;
+	} else if (copied == h * OP2_FB_DMG_SEGS) {
+		op2_fb_dmg_full++;
+	}
+	op2_fb_dmg_us += ((mach_absolute_time() - t0) * 10) / 192;
+	return true;
+}
+
 #ifndef IOMallocData
 #define IOMallocData(sz) IOMalloc(sz)
 #endif
@@ -383,6 +522,7 @@ AppleCLCD::drawProgressBar(uint32_t percent)
 	uint32_t backIdx = fFrontBuf ^ 1;
 	bool dbl = fDoubleBuffer && fActivePipe != NULL && fBufPixels[backIdx] != 0 && fBufPhys[backIdx] != 0;
 	uint8_t *fb = (uint8_t *)(dbl ? fBufPixels[backIdx] : fPixels);
+	op2_fb_dmg_invalidate(-1);   /* the bar is drawn behind the damage hashes (software path) */
 
 	int32_t bar_w = 440;
 	int32_t bar_h = 12;
@@ -1583,6 +1723,16 @@ AppleCLCD::presentPending(void)
 		    sWinN, ns / 1000000ULL,
 		    op2_fb_perf_deferred, op2_fb_perf_early, op2_fb_swapwait_waits, op2_fb_swapwait_timeouts,
 		    (int)fDoubleBuffer);
+		if (op2_fb_damage_on() && op2_fb_dmg_frames != 0) {
+			/* software path: how much of each frame was really written (segments of 1/4 row) */
+			IOLog("OP2 FB DMG: %llu frames: wrote %llu of %llu segments (%llu%%), %llu frames unchanged, %llu whole, "
+			    "%lluus avg hash+copy\n",
+			    op2_fb_dmg_frames, op2_fb_dmg_copied, op2_fb_dmg_segs,
+			    op2_fb_dmg_segs ? (op2_fb_dmg_copied * 100) / op2_fb_dmg_segs : 0,
+			    op2_fb_dmg_none, op2_fb_dmg_full, op2_fb_dmg_us / op2_fb_dmg_frames);
+			op2_fb_dmg_frames = op2_fb_dmg_copied = op2_fb_dmg_segs = op2_fb_dmg_none = op2_fb_dmg_full = 0;
+			op2_fb_dmg_us = 0;
+		}
 		op2_fb_perf_sum_us = 0;
 		op2_fb_civac_us_sum = 0;
 		op2_fb_perf_max_us = 0;
@@ -2108,7 +2258,26 @@ AppleCLCD::present(const uint8_t *rec)
 	}
 
 	static bool sHasNonZeroUI = false;
-	if (shown_nz > 0) {
+	/*
+	 * Software rendering (2026-12-08): once CoreAnimation has drawn something, its black frames are shown too. The
+	 * check below samples 1 pixel in 1024, so a dark screen with small content (status-bar text, a spinner) also
+	 * counted as "empty", and the panel kept an older frame (1-5 "preserving display" per software boot, e.g.
+	 * logs/daily-20261207-195925.log). CoreAnimation hands over finished frames here; nothing half-drawn to hide.
+	 * The boot splash still stays until the first non-black frame; metal>=2 keeps the old rule (GPU frames that
+	 * were not written yet look empty). Boot-arg op2fb_keepblack=1: the old rule in software mode too.
+	 */
+	static int sKeepBlack = -1;
+	if (sKeepBlack < 0) {
+		int kb = 0;
+		PE_parse_boot_argn("op2fb_keepblack", &kb, sizeof(kb));
+		sKeepBlack = (kb != 0 || op2_gpu_renders()) ? 1 : 0;
+	}
+	if (shown_nz == 0 && sHasNonZeroUI && sKeepBlack == 0) {
+		static uint32_t sBlackLog = 0;
+		if (++sBlackLog <= 5 || (sBlackLog % 120) == 0) {
+			IOLog("OP2 FB: showing a frame with no sampled RGB pixels (surface %u, #%u)\n", shown_id, sBlackLog);
+		}
+	} else if (shown_nz > 0) {
 		sHasNonZeroUI = true;
 	} else {
 		/*
@@ -2229,6 +2398,7 @@ AppleCLCD::present(const uint8_t *rec)
 		op2_fb_civac_us_sum += ((mach_absolute_time() - tc0) * 10) / 192;   /* FB PERF "clean=" */
 		if (src != 0 && bpe == 4 && dstPixels != 0) {
 			if (s->width == 1242 && s->height == 2208) {
+				op2_fb_dmg_invalidate(-1);   /* writes a panel buffer behind the damage hashes */
 				static uint32_t sy_map[1920];
 				static bool maps_ready = false;
 				if (!maps_ready) {
@@ -2300,11 +2470,18 @@ AppleCLCD::present(const uint8_t *rec)
 				if (h > (int32_t)fHeight) h = (int32_t)fHeight;
 				uint64_t last = (uint64_t)s->offset + (uint64_t)(h - 1) * s->bytesPerRow + (uint64_t)w * 4;
 				if (w > 0 && h > 0 && s->memory != NULL && last <= s->memory->getLength()) {
-					uint32_t line_bytes = (uint32_t)w * 4;
-					for (int32_t y = 0; y < h; y++) {
-						const void *src_line = (const void *)(src + s->offset + (uint64_t)y * s->bytesPerRow);
-						void *dst_line = (void *)(dstPixels + (uint64_t)y * fRowBytes);
-						memcpy(dst_line, src_line, line_bytes);
+					/* software rendering: changed segments only (op2_fb_dmg_copy); metal>=2 never takes it */
+					if (!(op2_fb_damage_on() && w == (int32_t)fWidth && h == (int32_t)fHeight &&
+					    dstPixels == fBufPixels[dstIdx] &&
+					    op2_fb_dmg_copy(src + s->offset, s->bytesPerRow, dstPixels, fRowBytes,
+					    (uint32_t)w, (uint32_t)h, dstIdx))) {
+						op2_fb_dmg_invalidate(dstPixels == fBufPixels[dstIdx] ? (int)dstIdx : -1);
+						uint32_t line_bytes = (uint32_t)w * 4;
+						for (int32_t y = 0; y < h; y++) {
+							const void *src_line = (const void *)(src + s->offset + (uint64_t)y * s->bytesPerRow);
+							void *dst_line = (void *)(dstPixels + (uint64_t)y * fRowBytes);
+							memcpy(dst_line, src_line, line_bytes);
+						}
 					}
 				}
 			}
@@ -2471,6 +2648,15 @@ uint32_t
 op2_fb_get_present_count(void)   /* frames of the current render server (a restarted one starts at 0) */
 {
 	return op2_fb_pid_frames;
+}
+
+/* 2026-12-08: the UI is drawing (OP2_UI_UP frames since boot): OP2Buttons publishes the Home service then */
+extern "C" bool op2_fb_ui_up(void);
+
+bool
+op2_fb_ui_up(void)
+{
+	return op2_fb_ui_frames >= OP2_UI_UP;
 }
 
 extern "C" bool op2_fb_ios_asleep(void);
@@ -2700,7 +2886,9 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
 			}
 			op2_fb_pid_frames++;
 		}
-		if (op2_fb_swap_count < 3 || (op2_fb_swap_count % 20) == 19) {
+		/* software path (2026-12-08): every 1500th, not every 20th: one identical stack a second filled ~15 % of
+		 * the 260 KB log (123 lines in logs/daily-20261207-195925.log); metal>=2 unchanged */
+		if (op2_fb_swap_count < 3 || (op2_fb_swap_count % (op2_gpu_renders() ? 20 : 1500)) == 19) {
 			op2_psnap_ustack("SwapEnd");   /* D3: the path that does reach SwapEnd */
 		}
 		fFB->swap(rec);
