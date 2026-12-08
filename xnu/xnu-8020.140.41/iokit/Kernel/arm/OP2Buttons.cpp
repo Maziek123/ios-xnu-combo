@@ -33,17 +33,28 @@ struct IOHIDPacketHeader {
 	uint32_t eventCount;      /* 1 (MUST be >= 1 for _IOHIDEventCreateWithBytes) */
 };
 
-/* IOHIDDigitizerEventData (IOHIDEventStructDefs.h) + IOHIDEvent::digitizerEvent
- * (IOHIDEvent.cpp): finger => transducerType 2, identity 2, orientation
- * quality w/ major/minor radius 5.0. transducerIndex is the stable path ID. */
+/*
+ * IOHIDKeyboardEventData as iOS 15.6 reads it (2026-12-08, from the 19G71 shared cache): IOKit's event-size table
+ * (IOHIDEventCreate, type 3) gives 0x20 bytes, and IOHIDEventCreateKeyboardEvent stores usagePage at +0x10, usage at
+ * +0x12, down at +0x14 and pressCount = 1 at +0x1c (byte); the kernel's IOHIDEvent::keyboardEvent also sets options
+ * kIOHIDEventOptionIsAbsolute (1) and pressCount 1 (longPress/clickSpeed 0). main's iOS 12 record was 24 bytes
+ * (no flags, no pressCount). iOS 15's _IOHIDEventCreateWithBytes sizes the event from the record's own size field
+ * (HIDEvent initWithSize:), so with 24 bytes pressCount was read past the end of the event's data. Boot-arg
+ * op2keyrec=24: the old 24-byte record (A/B test).
+ */
 struct IOHIDKeyboardRecord {
-	uint32_t size;            /* 0x00: 0x18 (24 bytes) */
+	uint32_t size;            /* 0x00: 0x20 (32 bytes; 0x18 with op2keyrec=24) */
 	uint32_t type;            /* 0x04: 0x03 (kIOHIDEventTypeKeyboard) */
-	uint32_t options;         /* 0x08: 0 */
-	uint32_t depth;           /* 0x0c: 0 */
+	uint32_t options;         /* 0x08: 1 (kIOHIDEventOptionIsAbsolute, as IOHIDEvent::keyboardEvent) */
+	uint32_t depth;           /* 0x0c: 0 (depth byte + 3 reserved) */
 	uint16_t usagePage;       /* 0x10: 0x000c (Consumer) */
 	uint16_t usage;           /* 0x12: 0x0040 (Menu / Home Button) */
 	uint32_t down;            /* 0x14: 1 if pressed, 0 if released */
+	uint32_t flags;           /* 0x18: 0 */
+	uint8_t  pressCount;      /* 0x1c: 1 (single press) */
+	uint8_t  longPress;       /* 0x1d: 0 */
+	uint8_t  clickSpeed;      /* 0x1e: 0 */
+	uint8_t  reserved;        /* 0x1f */
 };
 
 struct IOHIDKeyboardPacket {
@@ -52,8 +63,8 @@ struct IOHIDKeyboardPacket {
 };
 #pragma pack(pop)
 static_assert(sizeof(struct IOHIDPacketHeader) == 28, "IOHIDPacketHeader size mismatch");
-static_assert(sizeof(struct IOHIDKeyboardRecord) == 24, "IOHIDKeyboardRecord size mismatch");
-static_assert(sizeof(struct IOHIDKeyboardPacket) == 52, "IOHIDKeyboardPacket size mismatch");
+static_assert(sizeof(struct IOHIDKeyboardRecord) == 32, "IOHIDKeyboardRecord size mismatch");
+static_assert(sizeof(struct IOHIDKeyboardPacket) == 60, "IOHIDKeyboardPacket size mismatch");
 
 #pragma pack(push, 1)
 struct IOHIDElementStruct {
@@ -116,9 +127,14 @@ private:
 	IOLock             *fLock;
 	uint64_t            fSenderID;
 	bool                fHasNotificationPort;
+	uint32_t            fRecSize;      /* keyboard record size sent: 32 (iOS 15) or 24 (op2keyrec=24) */
+	thread_call_t       fDrainCall;    /* 0.5 s after a key: did backboardd read the queue? */
 
 public:
 	bool                fPublished;
+	uint32_t            fPosted;       /* key records enqueued */
+	uint32_t            fDrainLogs;    /* drain-check lines logged (capped) */
+	void drainCheck(void);
 
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -134,6 +150,19 @@ public:
 OSDefineMetaClassAndStructors(OP2Buttons, IOHIDEventService);
 
 static OP2Buttons *gOP2Buttons = NULL;
+
+/*
+ * 2026-12-08: 0.5 s after a key record, read the shared queue's head/tail (IODataQueueMemory: queueSize, head, tail).
+ * head == tail: backboardd's IOHIDLib dequeued the record (it reached backboardd's event system); otherwise it never
+ * read the queue (no notification, connection gone). "OP2 Buttons: queue ..." lines, 40 max.
+ */
+static void
+op2_buttons_drain_check(__unused thread_call_param_t a, __unused thread_call_param_t b)
+{
+	if (gOP2Buttons != NULL) {
+		gOP2Buttons->drainCheck();
+	}
+}
 
 class OP2ButtonsUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(OP2ButtonsUserClient);
@@ -167,6 +196,7 @@ extern "C" void op2_ui_activity(int press);   /* OP2Framebuffer.cpp */
 static thread_call_t op2_buttons_late_call;
 static uint32_t op2_buttons_late_usage = 0x40;   /* the held press: Home (0x40) or Power (0x30) */
 extern "C" bool op2_fb_ios_asleep(void);        /* OP2Framebuffer.cpp: iOS has the display asleep */
+extern "C" bool op2_fb_ui_up(void);             /* OP2Framebuffer.cpp: OP2_UI_UP frames presented since boot */
 
 static void
 op2_buttons_late_press(__unused thread_call_param_t a, __unused thread_call_param_t b)
@@ -175,10 +205,20 @@ op2_buttons_late_press(__unused thread_call_param_t a, __unused thread_call_para
 		return;
 	}
 	uint32_t usage = op2_buttons_late_usage;
-	if (!gOP2Buttons->fPublished) {   /* a press queued before 150 s: publish now, the press 3 s later */
+	if (!gOP2Buttons->fPublished) {   /* a press queued before the UI was up: publish now, the press 3 s later */
+		uint64_t now_s = mach_absolute_time() / 19200000ULL;
+		bool ui = op2_fb_ui_up();
+		if (!ui && now_s < 150) {
+			/* 2026-12-08: not yet; look again in 0.5 s (publishes when the UI draws, at 150 s at the latest) */
+			uint64_t deadline;
+			clock_interval_to_deadline(500, kMillisecondScale, &deadline);
+			thread_call_enter_delayed(op2_buttons_late_call, deadline);
+			return;
+		}
 		gOP2Buttons->fPublished = true;
 		gOP2Buttons->registerService();
-		IOLog("OP2 Buttons: published at %llu s for the queued Home press\n", mach_absolute_time() / 19200000ULL);
+		IOLog("OP2 Buttons: published at %llu s for the queued Home press (%s)\n", now_s,
+		    ui ? "the UI is drawing" : "150 s");
 		IOSleep(3000);
 	}
 	if (usage == 0x30 && !op2_fb_ios_asleep()) {
@@ -230,17 +270,22 @@ op2_button_post(uint32_t usage, uint32_t down)
 		 * came at 116 s: the wake was lost, iOS believed the screen off and stopped drawing. Now the service is
 		 * published at 150 s and the press follows 3 s later, as for a press after 150 s.
 		 */
+		/*
+		 * 2026-12-08: once the UI is drawing (OP2_UI_UP frames: SpringBoard is past its start, Setup's Hello is up)
+		 * the service is published at once instead of waiting for 150 s: with cpus=3 the user pressed Home from 123 s
+		 * and every press but the first was dropped until 150 s. 150 s stays the latest.
+		 */
 		uint64_t now_s = mach_absolute_time() / 19200000ULL;
 		uint32_t delay_ms = 3000;
-		if (now_s < 150) {
+		if (now_s < 150 && !op2_fb_ui_up()) {
 			static bool sQueued;
 			if (sQueued) {
 				return;   /* one queued press is enough */
 			}
 			sQueued = true;
 			op2_buttons_late_usage = usage;
-			delay_ms = (uint32_t)((150 - now_s) * 1000);   /* the handler publishes, then presses 3 s later */
-			IOLog("OP2 Buttons: %s press at %llu s: service published and press sent at 150 s (+3 s)\n",
+			delay_ms = 500;   /* the handler publishes once the UI draws (150 s at the latest), presses 3 s later */
+			IOLog("OP2 Buttons: %s press at %llu s: held until the UI draws (150 s at the latest), sent 3 s after\n",
 			    usage == 0x30 ? "Power" : "Home", now_s);
 			op2_buttons_late_call = thread_call_allocate(op2_buttons_late_press, NULL);
 			if (op2_buttons_late_call != NULL) {
@@ -253,7 +298,8 @@ op2_button_post(uint32_t usage, uint32_t down)
 		gOP2Buttons->fPublished = true;
 		gOP2Buttons->registerService();
 		op2_buttons_late_usage = usage;
-		IOLog("OP2 Buttons: published on the first %s press; the press follows in 3 s\n", usage == 0x30 ? "Power" : "Home");
+		IOLog("OP2 Buttons: published at %llu s on the first %s press (%s); the press follows in 3 s\n", now_s,
+		    usage == 0x30 ? "Power" : "Home", now_s < 150 ? "the UI is drawing" : "after 150 s");
 		op2_buttons_late_call = thread_call_allocate(op2_buttons_late_press, NULL);
 		if (op2_buttons_late_call != NULL) {
 			uint64_t deadline;
@@ -469,6 +515,12 @@ OP2Buttons::start(IOService *provider)
 
 	setProperty(kIOUserClientClassKey, "OP2ButtonsUserClient");
 
+	{
+		uint32_t rec = 32;
+		PE_parse_boot_argn("op2keyrec", &rec, sizeof(rec));
+		fRecSize = (rec == 24) ? 24 : 32;
+	}
+	fDrainCall = thread_call_allocate(op2_buttons_drain_check, NULL);
 	fHasNotificationPort = false;
 	fSenderID = getRegistryEntryID();
 	gOP2Buttons = this;
@@ -486,7 +538,8 @@ OP2Buttons::start(IOService *provider)
 			registerService();
 		}
 	}
-	IOLog("OP2 Buttons: started and registered as built-in consumer service (senderID 0x%llx)\n", fSenderID);
+	IOLog("OP2 Buttons: started and registered as built-in consumer service (senderID 0x%llx, key record %u bytes)\n",
+	    fSenderID, fRecSize);
 	return true;
 }
 
@@ -529,24 +582,56 @@ OP2Buttons::key(uint32_t usage, uint32_t down)
 	pkt.hdr.attributeLength = 0;
 	pkt.hdr.eventCount = 1;
 
-	pkt.rec.size = sizeof(IOHIDKeyboardRecord);
+	bool full = (fRecSize == sizeof(IOHIDKeyboardRecord));
+	pkt.rec.size = fRecSize;
 	pkt.rec.type = 0x03; /* kIOHIDEventTypeKeyboard */
-	pkt.rec.options = 0;
+	pkt.rec.options = full ? 1 : 0; /* kIOHIDEventOptionIsAbsolute, as IOHIDEvent::keyboardEvent (main: 0) */
 	pkt.rec.depth = 0;
 	pkt.rec.usagePage = 0x000c; /* kHIDPage_Consumer */
 	pkt.rec.usage = (uint16_t)usage;
 	pkt.rec.down = down ? 1 : 0;
+	pkt.rec.flags = 0;
+	pkt.rec.pressCount = 1;   /* not sent with op2keyrec=24 (the record ends at +0x18) */
 
 	IOLockLock(fLock);
-	bool ok = fQueue->enqueue(&pkt, sizeof(pkt));
+	bool ok = fQueue->enqueue(&pkt, (UInt32)(sizeof(IOHIDPacketHeader) + fRecSize));
+	if (ok) {
+		fPosted++;
+	}
 	IOLockUnlock(fLock);
 
 	if (ok) {
-		IOLog("OP2 Buttons: posted key 0x%x %s [sender 0x%llx]\n",
-		    usage, down ? "DOWN" : "UP", fSenderID);
+		IOLog("OP2 Buttons: posted key 0x%x %s [sender 0x%llx, record %u bytes, pressCount %u, backboardd %s]\n",
+		    usage, down ? "DOWN" : "UP", fSenderID, fRecSize, full ? 1u : 0u,
+		    fHasNotificationPort ? "connected" : "NOT connected");
+		if (fDrainCall != NULL) {
+			uint64_t deadline;
+			clock_interval_to_deadline(500, kMillisecondScale, &deadline);
+			thread_call_enter_delayed(fDrainCall, deadline);
+		}
 	} else {
-		IOLog("OP2 Buttons: queue full, key event dropped\n");
+		IOLog("OP2 Buttons: queue full, key event dropped (backboardd is not reading the queue)\n");
 	}
+}
+
+void
+OP2Buttons::drainCheck(void)
+{
+	if (fQueue == NULL || fDrainLogs >= 40) {
+		return;
+	}
+	struct {
+		uint32_t queueSize, head, tail;
+	} q = { 0, 0, 0 };
+	IOMemoryDescriptor *md = fQueue->getMemoryDescriptor();
+	if (md == NULL) {
+		return;
+	}
+	md->readBytes(0, &q, sizeof(q));
+	md->release();
+	fDrainLogs++;
+	IOLog("OP2 Buttons: queue after %u key records: head %u tail %u size %u -> %s\n", fPosted, q.head, q.tail,
+	    q.queueSize, q.head == q.tail ? "drained (backboardd read it)" : "NOT drained (backboardd has not read the queue)");
 }
 
 bool
@@ -595,7 +680,7 @@ OP2ButtonsUserClient::start(IOService *provider)
 		}
 		fPrivate = op2_hid_private_queue(4096);
 	}
-	IOLog("OP2 Buttons: user client started for task %p (%s)%s\n", (void *)fTask, name,
+	IOLog("OP2 Buttons: user client %p started for task %p (%s)%s\n", (void *)this, (void *)fTask, name,
 	    fIsBackboardd ? ": the event queue" : fPrivate ? ": a private empty queue" : ": NO queue");
 	return true;
 }
@@ -619,7 +704,8 @@ OP2ButtonsUserClient::clientClose(void)
 {
 	char name[32] = {0};
 	proc_selfname(name, sizeof(name));
-	IOLog("OP2 Buttons: client close called by %s\n", name);
+	IOLog("OP2 Buttons: client close called by %s (user client %p%s)\n", name, (void *)this,
+	    (fOwner != NULL && fIsBackboardd && fOwner->hasNotificationPort()) ? "; the queue keeps backboardd's port" : "");
 	terminate();
 	return kIOReturnSuccess;
 }
@@ -664,6 +750,13 @@ OP2ButtonsUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IO
 	}
 	md->retain();
 	*memory = md;
+	{
+		static int sMapLogs;
+		if (sMapLogs++ < 10) {
+			IOLog("OP2 Buttons: user client %p maps %s (type %u, %llu bytes)\n", (void *)this,
+			    fIsBackboardd ? "the event queue" : "its private queue", type, (unsigned long long)md->getLength());
+		}
+	}
 	if (options) {
 		*options = 0;
 	}
@@ -679,15 +772,15 @@ OP2ButtonsUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 
 	switch (selector) {
 	case 0: /* kIOHIDLibUserClientOpen */
-		IOLog("OP2 Buttons: %s client open (selector 0)\n", name);
+		IOLog("OP2 Buttons: %s client open (selector 0, user client %p)\n", name, (void *)this);
 		return kIOReturnSuccess;
 
 	case 1: /* kIOHIDLibUserClientClose */
-		IOLog("OP2 Buttons: %s client close (selector 1)\n", name);
+		IOLog("OP2 Buttons: %s client close (selector 1, user client %p)\n", name, (void *)this);
 		return kIOReturnSuccess;
 
 	case 2: /* kIOHIDLibUserClientStop */
-		IOLog("OP2 Buttons: %s client stop (selector 2)\n", name);
+		IOLog("OP2 Buttons: %s client stop (selector 2, user client %p)\n", name, (void *)this);
 		return kIOReturnSuccess;
 
 	case 14: /* kIOHIDLibUserClientGetElementCount */
