@@ -1,0 +1,62 @@
+--- a/src/compiler/air/air_to_nir.c	2026-12-08 05:00:23
++++ b/src/compiler/air/air_to_nir.c	2026-12-08 05:00:43
+@@ -3986,6 +3986,7 @@
+  */
+ static void plan_globals(struct air_ctx *c);
+ static void run_static_initializers(struct air_ctx *c);
++static void store_global_initializers(struct air_ctx *c);
+ 
+ /* Does this value hold a pointer anywhere inside it? */
+ static bool
+@@ -5176,6 +5177,7 @@
+    plan_globals(c);
+    sf->plan = c->global_plan;
+    if (!c->error[0])
++      store_global_initializers(c);   /* a scratch global's initial value, before its initializers */
+       run_static_initializers(c);     /* in the entry point, before any call */
+    c->m = saved_m;
+    c->global_plan = saved_plan;
+@@ -6512,6 +6514,43 @@
+    }
+ }
+ 
++/* A program-scope variable's own initial value (OnePlus 2, 2026-12-08). plan_globals puts a mutable global in
++ * scratch and relied on the static initializers to write it, but those write only the fields they compute: CA iOS 15's
++ * fixed_frag_lph_cph keeps the rest of fc_fragment_shader_config in the global's LLVM initializer, and every field
++ * nobody stored read as undefined -- on the GPU whatever the private memory held, in NIR an undef that kept the whole
++ * uber shader (9200 instructions) from folding. Stored here, at the top of the entry point, before the
++ * initializers run; byte stores where a word would be misaligned.
++ */
++static void
++store_global_initializers(struct air_ctx *c)
++{
++   for (unsigned i = 0; i < c->m->num_globals; i++) {
++      const struct air_global_plan *pl = &c->global_plan[i];
++      const struct air_global *g = c->m->globals[i];
++      if (pl->skip || pl->fold || pl->class != AIR_PTR_SCRATCH || !pl->has_offset || !g->init)
++         continue;
++      uint64_t size = air_type_alloc_size(c->m, g->value_type);
++      if (!size || size > 4096)
++         continue;
++      uint8_t *data = rzalloc_size(c->nir, size);
++      if (!write_constant(c, g->value_type, g->init, data))
++         continue;   /* not plain data: left to the initializers, as before */
++      for (uint64_t off = 0; off < size;) {
++         uint64_t at = pl->offset + off;
++         if (at % 4 == 0 && off + 4 <= size) {
++            uint32_t w;
++            memcpy(&w, data + off, 4);
++            nir_store_scratch(&c->b, nir_imm_int(&c->b, w), nir_imm_int(&c->b, (int)at), .align_mul = 4);
++            off += 4;
++         } else {
++            nir_store_scratch(&c->b, nir_imm_intN_t(&c->b, data[off], 8), nir_imm_int(&c->b, (int)at),
++                              .align_mul = 1);
++            off += 1;
++         }
++      }
++   }
++}
++
+ /* The functions of @llvm.global_ctors, inlined at the top of the entry point:
+  * this is where a function constant turns into the program-scope variable the
+  * body reads (AV1SW computes kPixelShift from kBitDepth that way).

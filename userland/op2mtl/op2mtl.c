@@ -39,6 +39,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+
+#define OP2MTL_CACHE_ROOT "/private/var/mobile/Library/Caches/op2mtl"   /* /var/tmp kept none (round fable-36) */
 #include <time.h>
 #include <unistd.h>
 #include "compiler/nir/nir_serialize.h"
@@ -301,6 +303,7 @@ struct op2mtl_pipeline {
    /* framebuffer fetch (fb_shadow_update): known at the first draw, when ir3 has compiled the fragment function */
    bool fb_known, fb_read;
    unsigned fb_first, fb_count;       /* the fetch's sampler slots: [fb_first, fb_count), after the function's own */
+   int fb_slot[OP2MTL_MAX_COLOR];     /* attachment k's fetch slot, -1 none (fb_count = highest + 1) */
 };
 
 struct binding {
@@ -352,6 +355,7 @@ struct op2mtl_device {
    bool no_fbfetch;                   /* OP2MTL_NOFBFETCH: the A/B (the fetch slot stays unbound, as before) */
    bool fb_copy;                      /* OP2MTL_FBCOPY: the shadow copy (round fable-16/17: GPU hangs) */
    op2mtl_texture *att0;              /* this pass's colour attachment 0 (the fetch reads it in place) */
+   op2mtl_texture *att[OP2MTL_MAX_COLOR]; /* every colour attachment of this pass (fetches of 1.. read them in place) */
    uint64_t fb_draws, fb_pixels;
    uint32_t fb_said;
    struct tcache tcache;              /* translated functions (translate()): memory, then disk */
@@ -493,10 +497,14 @@ lower_point_coord(nir_shader *s)
  * itself at `slot` after a texture barrier. Reads of other attachments (CA's masks) become zero. Returns whether the
  * shader read the framebuffer at all.
  */
-static bool
-lower_fb_fetch(nir_shader *s, unsigned slot)
+static unsigned
+lower_fb_fetch(nir_shader *s, const int slot_of[OP2MTL_MAX_COLOR], bool *any)
 {
    bool progress = false;
+   unsigned mask = 0;   /* attachments read (2026-12-07: CA iOS 15 composites its memoryless attachment 1 into 0 by
+                         * fetching it; reading it as zero left every such layer empty). Attachment k reads
+                         * slot_of[k]: fixed_frag_lph_cph declares the attachments as its textures 0-2 (attachment_k,
+                         * its no-fetch path), so the fetch reuses those slots and needs none past its 15 textures */
    nir_foreach_function_impl(impl, s) {
       nir_builder b = nir_builder_create(impl);
       nir_foreach_block(block, impl) {
@@ -508,7 +516,11 @@ lower_fb_fetch(nir_shader *s, unsigned slot)
                continue;
             b.cursor = nir_before_instr(instr);
             nir_def *v;
-            if (nir_intrinsic_io_semantics(in).location == FRAG_RESULT_DATA0 && in->def.num_components <= 4) {
+            unsigned loc = nir_intrinsic_io_semantics(in).location;
+            unsigned k = loc >= FRAG_RESULT_DATA0 ? loc - FRAG_RESULT_DATA0 : ~0u;
+            if (k < OP2MTL_MAX_COLOR && slot_of[k] >= 0 && in->def.num_components <= 4) {
+               unsigned slot = (unsigned)slot_of[k];
+               mask |= 1u << k;
                nir_def *xy = nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
                nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
                tex->op = nir_texop_txf;
@@ -535,11 +547,14 @@ lower_fb_fetch(nir_shader *s, unsigned slot)
    }
    if (progress) {
       s->info.fs.uses_fbfetch_output = false;
-      BITSET_SET(s->info.textures_used, slot);
-      BITSET_SET(s->info.textures_used_by_txf, slot);
-      s->info.num_textures = MAX2(s->info.num_textures, slot + 1);
+      u_foreach_bit(k, mask) {
+         BITSET_SET(s->info.textures_used, slot_of[k]);
+         BITSET_SET(s->info.textures_used_by_txf, slot_of[k]);
+         s->info.num_textures = MAX2(s->info.num_textures, (unsigned)slot_of[k] + 1);
+      }
    }
-   return progress;
+   *any = progress;
+   return mask;
 }
 
 /*
@@ -650,15 +665,80 @@ solid_position(nir_shader *s, unsigned dl, unsigned comps)
  * scratch into a word array; indirect indices become bcsel ladders; vars_to_ssa and folding leave registers.
  * Host check (scratchpad scratchtest): both shaders end with scratch_size 0 and no scratch intrinsics.
  */
+/* nir_lower_scratch_to_var without its clean-up loop (lower_scratch runs a cheaper one, see there) */
+static nir_mem_access_size_align
+scratch_word_cb(UNUSED nir_intrinsic_op intrin, UNUSED uint8_t bytes, UNUSED uint8_t bit_size, UNUSED uint32_t align,
+                UNUSED uint32_t align_offset, UNUSED bool offset_is_const, UNUSED enum gl_access_qualifier access,
+                UNUSED const void *cb_data)
+{
+   return (nir_mem_access_size_align){ .num_components = 1, .bit_size = 32, .align = 4,
+                                       .shift = nir_mem_access_shift_method_scalar };
+}
+
+static bool
+scratch_word(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   nir_variable *var = data;
+   b->cursor = nir_before_instr(&intr->instr);
+   if (intr->intrinsic == nir_intrinsic_store_scratch)
+      nir_store_array_var(b, var, nir_ushr_imm(b, intr->src[1].ssa, 2), intr->src[0].ssa, 1);
+   else if (intr->intrinsic == nir_intrinsic_load_scratch)
+      nir_def_rewrite_uses(&intr->def, nir_load_array_var(b, var, nir_ushr_imm(b, intr->src[0].ssa, 2)));
+   else
+      return false;
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static void
+scratch_to_var(nir_shader *s)
+{
+   unsigned words = DIV_ROUND_UP(s->scratch_size, 4);
+   if (!words)
+      return;
+   nir_lower_mem_access_bit_sizes_options o = { .modes = nir_var_shader_temp | nir_var_function_temp,
+                                                .callback = scratch_word_cb };
+   NIR_PASS(_, s, nir_lower_mem_access_bit_sizes, &o);
+   nir_variable *var = nir_local_variable_create(nir_shader_get_entrypoint(s),
+                                                 glsl_array_type(glsl_uint_type(), words, 1), "scratch");
+   nir_shader_intrinsics_pass(s, scratch_word, nir_metadata_control_flow, var);
+   s->scratch_size = 0;
+}
+
 static unsigned
 lower_scratch(nir_shader *s)
 {
    unsigned before = s->scratch_size;
    if (!before)
       return 0;
-   NIR_PASS(_, s, nir_lower_scratch_to_var);
-   NIR_PASS(_, s, nir_lower_indirect_derefs, nir_var_function_temp, UINT32_MAX);
+   /* zero first (2026-12-08): byte stores become read-modify-writes of 32-bit words, and a word nobody stored is
+    * undef; NIR cannot prove extract_u16(iand(undef, 0xffff0000), 0) is 0, so CA's config never folded (9200
+    * instructions, 6-8 s per ir3 compile). Uninitialised private memory is undefined in Metal: zero is a legal value.
+    * The globals' own initial values are stored after this, by the front end (op2-air-global-init.patch). */
+   {
+      nir_function_impl *e = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_before_impl(e));
+      for (unsigned off = 0; off + 4 <= ALIGN_POT(before, 4); off += 4)
+         nir_store_scratch(&b, nir_imm_int(&b, 0), nir_imm_int(&b, (int)off), .align_mul = 4);
+      s->scratch_size = ALIGN_POT(before, 4);
+   }
+   /* scratch_to_var, then a cheap loop that ends in dead_cf before anything costly (2026-12-08): the stock
+    * nir_lower_scratch_to_var cleans up with algebraic/cse rounds but no dead_cf, so each round walks the whole
+    * ~9000-instruction uber shader (Mac: 718 ms of the 843; phone: ~5.7 s per pipeline, Setup's watchdog).
+    * Once the config is SSA constants, dead_cf drops the switched-off branches. Mac: 202 ms, same NIR. */
+   scratch_to_var(s);
+   NIR_PASS(_, s, nir_copy_prop);
+   NIR_PASS(_, s, nir_opt_constant_folding);
    bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, s, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, s, nir_opt_constant_folding);
+      NIR_PASS(progress, s, nir_copy_prop);
+      NIR_PASS(progress, s, nir_opt_dead_cf);
+      NIR_PASS(progress, s, nir_opt_dce);
+   } while (progress);
+   NIR_PASS(_, s, nir_lower_indirect_derefs, nir_var_function_temp, UINT32_MAX);
    do {
       progress = false;
       NIR_PASS(progress, s, nir_lower_vars_to_ssa);
@@ -720,6 +800,22 @@ op2mtl_device_open(void)
    config.options = &cache;
    config.options_info = &info;
 
+   /*
+    * ir3's disk cache (2026-12-08, tools/mesa-op2/ir3-disk-cache-macho.patch, -Dshader-cache=enabled): the finished
+    * GPU programs, so a pipeline seen in an earlier boot costs no ir3 compile (cached ones still took ~0.3 s, new
+    * ones ~1 s, and backboardd waits for each). One directory per uid: Mesa makes its directories 0700, and the GPU
+    * processes run as mobile and as root. Mesa writes entries on its own thread. OP2MTL_NOCACHE: off, with ours.
+    */
+   if (getenv("OP2MTL_NOCACHE")) {
+      setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+   } else if (!getenv("MESA_SHADER_CACHE_DIR")) {
+      char dir[128];
+      mkdir(OP2MTL_CACHE_ROOT, 0777);
+      chmod(OP2MTL_CACHE_ROOT, 0777);
+      snprintf(dir, sizeof dir, "%s/mesa-%d", OP2MTL_CACHE_ROOT, (int)getuid());
+      setenv("MESA_SHADER_CACHE_DIR", dir, 0);
+   }
+
    op2mtl_device *dev = CALLOC_STRUCT(op2mtl_device);
    pthread_mutex_init(&dev->lock, NULL);
    dev->no_fbfetch = no_fbfetch;
@@ -727,6 +823,10 @@ op2mtl_device_open(void)
    dev->screen = fd_drm_screen_create_renderonly(fd, NULL, &config);
    if (!dev->screen)
       return fail("device: the msm device opened but gave no screen");
+   {
+      struct disk_cache *dc = dev->screen->get_disk_shader_cache ? dev->screen->get_disk_shader_cache(dev->screen) : NULL;
+      say("ir3 cache: %s (%s)", dc ? "on" : "off", getenv("MESA_SHADER_CACHE_DIR") ? getenv("MESA_SHADER_CACHE_DIR") : "-");
+   }
    dev->pipe = dev->screen->context_create(dev->screen, NULL, 0);
    if (!dev->pipe)
       return fail("device: %s gave no context", dev->screen->get_name(dev->screen));
@@ -848,9 +948,9 @@ op2mtl_library_free(op2mtl_library *lib)
  * OP2MTL_NOCACHE turns it off. The first store of every process deserializes what it wrote and serializes it
  * again, and turns the cache off if the bytes differ.
  */
-#define TCACHE_DIR    "/private/var/mobile/Library/Caches/op2mtl"   /* /var/tmp kept none (round fable-36) */
+#define TCACHE_DIR    OP2MTL_CACHE_ROOT   /* /var/tmp kept none (round fable-36) */
 #define TCACHE_MAGIC  0x4332504fu   /* "OP2C" */
-#define TCACHE_FORMAT 2
+#define TCACHE_FORMAT 3   /* 3 (2026-12-08): entries are scratch-lowered */
 
 static double
 now_ms(void)
@@ -1072,6 +1172,41 @@ tcache_lookup(struct tcache *c, const unsigned char key[20], bool *from_disk)
    return NULL;
 }
 
+struct tcache_job {
+   char path[128];
+   void *data;
+   size_t size;
+};
+static int tcache_write_said;
+
+static void *
+tcache_write_job(void *arg)
+{
+   struct tcache_job *j = arg;
+   char tmp[192];
+   snprintf(tmp, sizeof tmp, "%s.%d.%p.tmp", j->path, (int)getpid(), (void *)j);
+   int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0666);
+   if (fd < 0) {
+      /* a sandboxed process cannot write here: it keeps the entry in memory only */
+      if (!__atomic_fetch_add(&tcache_write_said, 1, __ATOMIC_RELAXED))
+         say("cache: cannot create %s: %s", tmp, strerror(errno));
+   } else {
+      bool ok = write(fd, j->data, j->size) == (ssize_t)j->size;
+      fchmod(fd, 0666);
+      if (ok)
+         fsync(fd);   /* the phone resets at its deadline: an entry should outlive the boot that made it */
+      close(fd);
+      if (!ok || rename(tmp, j->path)) {
+         if (!__atomic_fetch_add(&tcache_write_said, 1, __ATOMIC_RELAXED))
+            say("cache: cannot store %s: %s", j->path, strerror(errno));
+         unlink(tmp);
+      }
+   }
+   free(j->data);
+   free(j);
+   return NULL;
+}
+
 static void
 tcache_store(struct tcache *c, const unsigned char key[20], const nir_shader *nir,
              const struct air_shader_info *info, const nir_shader_compiler_options *opts)
@@ -1114,27 +1249,26 @@ tcache_store(struct tcache *c, const unsigned char key[20], const nir_shader *ni
    size_t size;
    blob_finish_get_buffer(&b, &data, &size);
    tcache_add(c, key, data, size);
-   char path[128], tmp[160];
-   tcache_path(key, path, sizeof path);
-   snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, (int)getpid());
-   int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0666);
-   if (fd < 0) {
-      /* a sandboxed process cannot write here: it keeps the entry in memory only */
-      if (!c->write_said++)
-         say("cache: cannot create %s: %s", tmp, strerror(errno));
+   /* the file is written and fsynced on its own thread (2026-12-08): in line, the fsync of each uber-shader
+    * entry held backboardd's render thread for most of the ~750 ms a new pipeline spent past air_to_nir */
+   struct tcache_job *j = malloc(sizeof *j);
+   void *copy = j ? malloc(size) : NULL;
+   if (!copy) {
+      free(j);
       return;
    }
-   bool ok = write(fd, data, size) == (ssize_t)size;
-   fchmod(fd, 0666);
-   if (ok)
-      fsync(fd);   /* the phone resets at its deadline: an entry should outlive the boot that made it */
-   close(fd);
-   if (!ok || rename(tmp, path)) {
-      if (!c->write_said++)
-         say("cache: cannot store %s: %s", path, strerror(errno));
-      unlink(tmp);
-      return;
+   memcpy(copy, data, size);
+   j->data = copy;
+   j->size = size;
+   tcache_path(key, j->path, sizeof j->path);
+   pthread_t t;
+   pthread_attr_t at;
+   pthread_attr_init(&at);
+   pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+   if (pthread_create(&t, &at, tcache_write_job, j)) {
+      tcache_write_job(j);   /* no thread: write it here, as before */
    }
+   pthread_attr_destroy(&at);
    c->stored++;
 }
 
@@ -1152,38 +1286,81 @@ tcache_report(struct tcache *c)
  * without them every specialized CA shader ran with its switches at zero and drew nothing (clears worked, every
  * draw left the target empty). air.function_constants: !{ptr @g, !"type", !"name", i32 index, i1 required}.
  */
-static int
-fc_index_by_name(void *mem, const void *bitcode, size_t size, const char *name)
+/*
+ * One parse per function (2026-12-08): reading the module once per name made 58 parses of fixed_frag_lph_cph's
+ * bitcode for every pipeline, ~4.4 s of the ~5 s each one took on the phone (after the scratch fix the rest is
+ * ~150 ms). The names and indices of each function's constants are read once and kept, keyed by its bitcode.
+ */
+struct fc_name { char name[48]; int index; };
+struct fc_names { const void *bitcode; unsigned n; struct fc_name *v; };
+static struct fc_names fc_names_cache[64];
+static unsigned fc_names_next;
+static pthread_mutex_t fc_names_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+fc_names_read(const void *bitcode, size_t size, struct fc_names *out)
 {
    const char *err = NULL;
-   void *ctx = ralloc_context(mem);
+   void *ctx = ralloc_context(NULL);
    struct air_module *m = air_module_read(ctx, bitcode, size, &err);
-   int found = -1;
-   for (unsigned i = 0; m && i < m->num_named_md && found < 0; i++) {
+   unsigned cap = 0;
+   out->bitcode = bitcode;
+   out->n = 0;
+   out->v = NULL;
+   for (unsigned i = 0; m && i < m->num_named_md; i++) {
       const struct air_named_md *n = &m->named_md[i];
       if (!n->name || strcmp(n->name, "air.function_constants"))
          continue;
-      for (unsigned j = 0; j < n->num_ops && found < 0; j++) {
+      for (unsigned j = 0; j < n->num_ops; j++) {
          const struct air_md *node = n->ops[j];
          if (!node || node->kind != AIR_MD_NODE)
             continue;
-         bool match = false;
+         /* !{ptr @g, !"type", !"name", i32 index, i1 required}: the last string before the first integer */
+         const char *name = NULL;
          for (unsigned k = 0; k < node->num_ops; k++) {
             const struct air_md *op = node->ops[k];
             if (!op)
                continue;
             const char *str = air_md_string(op);
-            if (str && !strcmp(str, name))
-               match = true;
+            if (str) {
+               name = str;
+               continue;
+            }
             uint64_t v;
-            if (match && op->kind == AIR_MD_VALUE && air_const_uint(op->value, &v)) {
-               found = (int)v;
+            if (name && op->kind == AIR_MD_VALUE && air_const_uint(op->value, &v)) {
+               if (out->n == cap) {
+                  cap = cap ? cap * 2 : 32;
+                  out->v = realloc(out->v, cap * sizeof *out->v);
+               }
+               strlcpy(out->v[out->n].name, name, sizeof out->v[out->n].name);
+               out->v[out->n].index = (int)v;
+               out->n++;
                break;
             }
          }
       }
    }
    ralloc_free(ctx);
+}
+
+static int
+fc_index_by_name(UNUSED void *mem, const void *bitcode, size_t size, const char *name)
+{
+   pthread_mutex_lock(&fc_names_lock);
+   struct fc_names *e = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(fc_names_cache) && !e; i++)
+      if (fc_names_cache[i].bitcode == bitcode)
+         e = &fc_names_cache[i];
+   if (!e) {
+      e = &fc_names_cache[fc_names_next++ % ARRAY_SIZE(fc_names_cache)];
+      free(e->v);
+      fc_names_read(bitcode, size, e);
+   }
+   int found = -1;
+   for (unsigned i = 0; i < e->n && found < 0; i++)
+      if (!strcmp(e->v[i].name, name))
+         found = e->v[i].index;
+   pthread_mutex_unlock(&fc_names_lock);
    return found;
 }
 
@@ -1239,6 +1416,10 @@ translate(op2mtl_device *dev, void *mem, const struct op2mtl_function *f, gl_sha
       nir = air_to_nir(mem, fn->bitcode, fn->bitcode_size, NULL, &opts, dev->nir_opts[s], info, &err);
       if (!nir)
          return fail("pipeline: %s: %s", f->name, err ? err : "translation failed");
+      /* 2026-12-08: scratch lowering before the store, so the cache keeps the folded shader (fixed_frag_lph_cph:
+       * ~9 instructions, not the ~9000-instruction uber shader). A hit then cost ~140 ms of reading the uber shader
+       * back plus ~135 ms of lowering on the phone, every pipeline; ir3's own compile was under 10 ms. */
+      lower_scratch(nir);
       if (!c->off) {
          double ms = now_ms() - t0;
          c->ms_translate += ms;
@@ -1369,18 +1550,22 @@ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
 
    pthread_mutex_lock(&dev->lock);
    struct air_shader_info vinfo, finfo;
+   double t_tr = now_ms();
    nir_shader *vs = translate(dev, p->mem, &d->vertex, MESA_SHADER_VERTEX, &vinfo);
    nir_shader *fs = vs ? translate(dev, p->mem, &d->fragment, MESA_SHADER_FRAGMENT, &finfo) : NULL;
    if (!vs || !fs)
       goto bad;
    {
+      double t_lo = now_ms();
       unsigned sv = lower_scratch(vs), sf = lower_scratch(fs);
+      double t_end = now_ms();
       bool left_v = uses_scratch(vs), left_f = uses_scratch(fs);
       static unsigned said_scratch;
-      if ((sv || sf || left_v || left_f) && said_scratch < 12) {
+      if (said_scratch < 200) {   /* every pipeline: scratch is 0/0 now that translate() lowers before caching */
          said_scratch++;
-         say("pipeline: %.30s + %.30s: scratch %u/%u bytes -> registers%s", d->vertex.name, d->fragment.name, sv, sf,
-             left_v || left_f ? ", SOME LEFT: fd4 skips its draws" : "");
+         /* times first: op2_trace keeps ~127 bytes of a line */
+         say("pipeline: tr %.0f lo %.0f ms, scratch %u/%u%s: %.24s + %.24s", t_lo - t_tr, t_end - t_lo, sv, sf,
+             left_v || left_f ? " SOME LEFT (fd4 skips)" : "", d->vertex.name, d->fragment.name);
       }
    }
    link_varyings(fs, &vinfo, &finfo, d->vertex.name, d->fragment.name);
@@ -1388,12 +1573,44 @@ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
       say("pipeline: %s reads [[point_coord]]: a PNTC input", d->fragment.name);
    finalize_for_gallium(vs);
    finalize_for_gallium(fs);
-   /* the fetch's slot: after every texture and image the function uses (what ir3 itself would have picked) */
+   /* the fetch's slots: after every texture and image the function uses (what ir3 itself would have picked). The
+    * info is gathered again first: with the scratch gone CA's config folds, and most of fixed_frag's 14 texture reads
+    * are dead code that the translation-time info still counted (the A4xx has 16 slots for them and the fetches) */
+   nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
    unsigned fb_slot = BITSET_LAST_BIT(fs->info.textures_used) + fs->info.num_images;
-   if (fb_slot < MAX_TEX && lower_fb_fetch(fs, fb_slot)) {
+   int slot_of[OP2MTL_MAX_COLOR];
+   for (unsigned k = 0; k < OP2MTL_MAX_COLOR; k++) {
+      char want[16];
+      snprintf(want, sizeof want, "attachment_%u", k);
+      slot_of[k] = -1;
+      for (unsigned r = 0; r < finfo.num_resources; r++)
+         if (finfo.resources[r].kind == AIR_RESOURCE_TEXTURE && finfo.resources[r].name &&
+             !strcmp(finfo.resources[r].name, want) && finfo.resources[r].index < MAX_TEX)
+            slot_of[k] = (int)finfo.resources[r].index;
+      if (slot_of[k] < 0 && fb_slot < MAX_TEX)
+         slot_of[k] = (int)fb_slot++;   /* no attachment_k texture: the next slot after the function's own */
+   }
+   for (unsigned k = 0; k < OP2MTL_MAX_COLOR; k++)
+      p->fb_slot[k] = -1;
+   bool fb_any = false;
+   unsigned fb_mask = lower_fb_fetch(fs, slot_of, &fb_any);
+   if (fb_any) {
       p->fb_read = true;
-      p->fb_first = fb_slot;
-      p->fb_count = fb_slot + 1;
+      p->fb_first = MAX_TEX;
+      p->fb_count = 0;
+      u_foreach_bit(k, fb_mask) {
+         p->fb_slot[k] = slot_of[k];
+         p->fb_first = MIN2(p->fb_first, (unsigned)slot_of[k]);
+         p->fb_count = MAX2(p->fb_count, (unsigned)slot_of[k] + 1);
+      }
+      if (!fb_mask)
+         p->fb_read = false;   /* every read was of an attachment with no slot: all zero, nothing to bind */
+      static unsigned said_mrt;
+      if (fb_mask & ~1u && said_mrt < 6) {
+         said_mrt++;
+         say("pipeline: %.40s fetches attachments 0x%x at slots %d,%d,%d", d->fragment.name, fb_mask,
+             p->fb_slot[0], p->fb_slot[1], p->fb_slot[2]);
+      }
    }
    p->fb_known = true;
    if (getenv("OP2MTL_SOLIDPOS") || getenv("OP2MTL_SOLIDVID")) {
@@ -1742,6 +1959,9 @@ op2mtl_texture_free(op2mtl_texture *t)
             dev->tex[s][i] = NULL;
    if (dev->att0 == t)
       dev->att0 = NULL;
+   for (unsigned i = 0; i < OP2MTL_MAX_COLOR; i++)
+      if (dev->att[i] == t)
+         dev->att[i] = NULL;
    pipe_sampler_view_reference(&t->view, NULL);
    pipe_surface_reference(&t->surf, NULL);
    pipe_resource_reference(&t->res, NULL);
@@ -1806,6 +2026,7 @@ op2mtl_pass_begin(op2mtl_device *dev, const struct op2mtl_pass_attachment color[
    pthread_mutex_lock(&dev->lock);
    struct pipe_framebuffer_state fb = { 0 };
    unsigned w = ~0u, h = ~0u;
+   memset(dev->att, 0, sizeof dev->att);
    for (unsigned i = 0; i < (dev->solid_rt ? 1u : OP2MTL_MAX_COLOR); i++) {
       op2mtl_texture *t = color[i].texture;
       if (!t)
@@ -1815,6 +2036,7 @@ op2mtl_pass_begin(op2mtl_device *dev, const struct op2mtl_pass_attachment color[
          return fail("pass: colour attachment %u is not a render target texture", i), false;
       }
       fb.cbufs[i] = t->surf;
+      dev->att[i] = t;
       if (i == 0)
          dev->att0 = t;
       fb.nr_cbufs = i + 1;
@@ -2059,6 +2281,16 @@ fb_shadow_update(op2mtl_device *dev)
    return true;
 }
 
+/* which attachment the pipeline's fetch reads at texture slot i, or -1 */
+static int
+fb_attachment_at(const op2mtl_pipeline *p, unsigned i)
+{
+   for (unsigned k = 0; k < OP2MTL_MAX_COLOR; k++)
+      if (p->fb_slot[k] == (int)i)
+         return (int)k;
+   return -1;
+}
+
 /* everything the current pipeline reads, bound; fails (by name) on a binding it needs and does not have */
 static bool
 bind_for_draw(op2mtl_device *dev)
@@ -2178,8 +2410,12 @@ bind_for_draw(op2mtl_device *dev)
       if (ntex) {
          struct pipe_sampler_view *views[MAX_TEX] = { 0 };
          for (unsigned i = 0; i < ntex && i < MAX_TEX; i++) {
-            if (fetch_here && i >= p->fb_first && i < p->fb_count) {
-               views[i] = fetch_view;   /* the fetch's slot, whatever CA bound at that index */
+            int k = fetch_here ? fb_attachment_at(p, i) : -1;
+            if (k >= 0) {
+               /* the fetch's slots, whatever CA bound at those indices: attachment 0 as before, the others in place */
+               op2mtl_texture *a = dev->att[k];
+               views[i] = k == 0 ? fetch_view :
+                          a && a->view && dev->fb.cbufs[k] == a->surf ? a->view : dev->zero_view;
             } else if (dev->tex[st][i]) {
                views[i] = dev->tex[st][i]->view;
             } else if (p->textures[st] & (1u << i)) {
@@ -2203,7 +2439,7 @@ bind_for_draw(op2mtl_device *dev)
       if (nsmp) {
          void *smp[MAX_TEX] = { 0 };
          for (unsigned i = 0; i < nsmp && i < MAX_TEX; i++)
-            smp[i] = fetch_here && i >= p->fb_first && i < p->fb_count ? dev->default_sampler :
+            smp[i] = fetch_here && fb_attachment_at(p, i) >= 0 ? dev->default_sampler :
                      p->inline_sampler[st][i] ? p->inline_sampler[st][i] :
                      dev->smp[st][i] ? dev->smp[st][i]->cso : dev->default_sampler;
          pipe->bind_sampler_states(pipe, ps, 0, MIN2(nsmp, MAX_TEX), smp);
@@ -2281,6 +2517,7 @@ op2mtl_pass_end(op2mtl_device *dev)
    pthread_mutex_lock(&dev->lock);
    dev->in_pass = false;
    dev->att0 = NULL;
+   memset(dev->att, 0, sizeof dev->att);
    pthread_mutex_unlock(&dev->lock);
 }
 
