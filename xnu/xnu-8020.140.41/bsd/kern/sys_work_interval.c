@@ -30,6 +30,7 @@
 #include <sys/kernel_types.h>
 #include <sys/sysproto.h>
 #include <sys/priv.h>
+#include <sys/proc.h>
 #include <sys/work_interval.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
@@ -77,6 +78,27 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
 		};
 
 		kret = kern_work_interval_create(current_thread(), &create_args);
+
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+		/*
+		 * OP2 (2026-12-08, log only): UIKit aborts with "Failed to create work interval" when this fails (Setup and
+		 * SpringBoard at the same moment, software-rendering boot logs/daily-20261207-195925.log, no "OP2 WI" line:
+		 * not the second-CA_CLIENT case of work_interval.c). Which process, which flags, which error. 20 lines max.
+		 */
+		if (kret != KERN_SUCCESS) {
+			static int op2_wic_logged;
+			if (op2_wic_logged < 20) {
+				char op2name[32];
+				op2_wic_logged++;
+				proc_selfname(op2name, sizeof(op2name));
+				printf("OP2 WI: create failed in %s[%d]: flags 0x%x (type 0x%x) kr %d (%s)\n",
+				    op2name, proc_selfpid(), create_params.wicp_create_flags,
+				    create_params.wicp_create_flags & WORK_INTERVAL_TYPE_MASK, kret,
+				    kret == KERN_FAILURE ? "thread already has one, or a group flag on CA_CLIENT" :
+				    kret == KERN_NOT_SUPPORTED ? "not supported" : "other");
+			}
+		}
+#endif
 
 		/* thread already has a work interval */
 		if (kret == KERN_FAILURE) {

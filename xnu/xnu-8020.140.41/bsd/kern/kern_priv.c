@@ -123,6 +123,19 @@ priv_check_cred(kauth_cred_t cred, int priv, int flags)
 	 * with a privilege error here.
 	 */
 	error = EPERM;
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	{
+		/* OP2 (2026-12-08): which privileges non-root processes are refused (40 lines max) */
+		static int op2_priv_denied;
+		if (op2_priv_denied < 40) {
+			char op2name[32];
+			op2_priv_denied++;
+			proc_selfname(op2name, sizeof(op2name));
+			printf("OP2 PRIV: denied %d to %s[%d] uid %d\n", priv, op2name, proc_selfpid(),
+			    kauth_cred_getuid(cred));
+		}
+	}
+#endif
 out:
 	return error;
 }

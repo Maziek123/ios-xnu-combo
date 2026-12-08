@@ -16,6 +16,7 @@
 #include <sys/kernel.h>
 #include <sys/proc_internal.h>
 #include <sys/kauth.h>
+#include <sys/priv.h>
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
 #include <sys/mount.h>
@@ -325,6 +326,28 @@ op2_mac_proc_check_fork(__unused kauth_cred_t cred, __unused struct proc *proc)
 	return 0;
 }
 
+/*
+ * 2026-12-08: PRIV_WORK_INTERVAL for everyone. On iOS the sandbox grants it; here no policy implemented priv_grant, so
+ * every non-root work_interval_ctl(CREATE2) got EPERM before kern_work_interval_create, and UIKit aborted ("Failed to
+ * create work interval"): Setup and SpringBoard together, right after a Home press (logs/daily-20261208-100204.log
+ * 3065-3133). A work interval only passes scheduling hints. Other privileges stay denied (kern_priv.c logs them).
+ */
+static int
+op2_mac_priv_grant(__unused kauth_cred_t cred, int priv)
+{
+	if (priv == PRIV_WORK_INTERVAL) {
+		static int logged;
+		if (logged < 5) {
+			char name[32];
+			logged++;
+			proc_selfname(name, sizeof(name));
+			printf("OP2 PRIV: granted PRIV_WORK_INTERVAL to %s[%d]\n", name, proc_selfpid());
+		}
+		return 0;
+	}
+	return EPERM;
+}
+
 static const struct mac_policy_ops op2_mac_ops = {
 	.mpo_policy_syscall = op2_mac_policy_syscall,
 	.mpo_vnode_check_signature = op2_mac_vnode_check_signature,
@@ -332,6 +355,7 @@ static const struct mac_policy_ops op2_mac_ops = {
 	.mpo_proc_check_get_cs_info = op2_mac_proc_check_get_cs_info,
 	.mpo_proc_check_set_cs_info = op2_mac_proc_check_set_cs_info,
 	.mpo_proc_check_fork = op2_mac_proc_check_fork,
+	.mpo_priv_grant = op2_mac_priv_grant,
 };
 
 static struct mac_policy_conf op2_amfi_mac_conf = {
